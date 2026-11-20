@@ -34,7 +34,7 @@ export interface RealagyConfig extends ModelLimitOverrides {
 	/** Derive a private agy copy that sends complete individual and parallel MCP
 	 * results to the model instead of agy's truncated preview. Default on. */
 	fullMcpOutput: boolean;
-	/** Run Agy with realagy's hidden agent profile (Pi's prompt and tools only)
+	/** Run Agy with realagy's hidden agent profile (Pi tools, native image viewing)
 	 * instead of Agy's default agent. */
 	agentProfile: boolean;
 	/** Inactivity guard in minutes: no agy output for this long fails the
@@ -508,7 +508,7 @@ export class RealagySettingsComponent implements Component, Focusable {
 			{
 				id: "agentProfile",
 				label: "Pi-only agent profile",
-				description: "Run Agy with realagy's hidden agent profile (Pi's prompt and tools only); false keeps Agy's default agent",
+				description: "Use Pi's tools, with native read_file for user-provided image paths and offloaded images; false keeps Agy's default agent",
 				currentValue: this.#state.agentProfile ? "true" : "false",
 				values: ["true", "false"],
 			},

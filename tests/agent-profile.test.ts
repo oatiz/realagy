@@ -20,6 +20,7 @@ test("the profile replaces agy's prompt, hides itself, and makes every bridged t
 	assert.ok(frontmatter.includes(`name: "${name}"`));
 	assert.match(frontmatter, /^hidden: true$/m);
 	assert.match(frontmatter, /^excludeDefaultComponents: true$/m);
+	assert.match(frontmatter, /^tools:\n  - read_file\nmcpServers:$/m);
 	// agy only loads the list form; one eager entry per tool.
 	assert.match(frontmatter, /^mcpServers:\n {2}- name: pi-bridge\n {4}tools:\n/m);
 	for (const tool of ["bash", "read", "bridge_poll_result"]) assert.ok(frontmatter.includes(`      "${tool}":\n        eager: true\n`), tool);
@@ -36,6 +37,20 @@ test("the profile defers how to work to pi's system prompt and steers agy's left
 	assert.doesNotMatch(PROFILE_PROMPT, /foreground|do not start/i);
 });
 
+test("explicit local image paths go straight to native read_file while inline images need no tool", () => {
+	assert.match(PROFILE_PROMPT, /read_file is for viewing images only/);
+	assert.match(PROFILE_PROMPT, /inline image directly, without a tool call/);
+	assert.match(PROFILE_PROMPT, /user explicitly provides a local image path.*pi-clipboard-.*read_file once.*instead of pi's read/);
+	assert.doesNotMatch(PROFILE_PROMPT, /including the initial read of an image/);
+});
+
+test("only an agy offload notice from a successful image result permits a native tool-result reread", () => {
+	assert.match(PROFILE_PROMPT, /successful pi tool result/);
+	assert.match(PROFILE_PROMPT, /once.*Resource offloaded.*\.system_generated\/steps/);
+	assert.match(PROFILE_PROMPT, /other paths from tool output/);
+	assert.match(PROFILE_PROMPT, /never.*denied read/i);
+});
+
 test("the profile name follows the tool set only", () => {
 	assert.equal(agentProfile(["a", "b"]).name, agentProfile(["a", "b"]).name);
 	assert.notEqual(agentProfile(["a", "b"]).name, agentProfile(["a", "c"]).name);
@@ -45,7 +60,7 @@ test("orchestrator profile enables native phase tools without exposing them to o
 	const normal = agentProfile(["read"]);
 	const orchestrator = agentProfile(["read"], true);
 	assert.notEqual(orchestrator.name, normal.name);
-	assert.match(orchestrator.content, /^tools:\n  - exit_plan_mode\n  - enter_plan_mode$/m);
+	assert.match(orchestrator.content, /^tools:\n  - read_file\n  - exit_plan_mode\n  - enter_plan_mode\nmcpServers:$/m);
 	assert.match(orchestrator.content, /"read":\n        eager: true/);
 	assert.match(orchestrator.content, /<plan_execute_protocol>/);
 	assert.match(orchestrator.content, /## Planning turns/);
