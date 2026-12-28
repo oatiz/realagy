@@ -6,8 +6,8 @@
 // subagents. A custom agent (`agy acp --agent NAME`, discovered as
 // `~/.gemini/config/agents/NAME.md`) with `excludeDefaultComponents: true`
 // gets exactly its Markdown body as system prompt (plus the ACP append) and
-// none of agy's native file, shell, or subagent tools. Verified live against
-// agy 1.5.2:
+// none of agy's default file, shell, or subagent tools unless explicitly
+// registered below. Verified live against agy 1.5.2:
 //   - `hidden: true` keeps the profile out of normal agy sessions' subagent
 //     lists (`agy agents` still lists it);
 //   - under a custom agent agy ignores `eagerMcpServers`: ACP-provided MCP
@@ -21,7 +21,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ORCHESTRATOR_PROMPT } from "./orchestrator-prompt.js";
 
 export const PROFILE_PREFIX = "realagy-";
 /** Profiles not used (mtime) for this long are deleted. */
@@ -41,7 +40,9 @@ export const PROFILE_PROMPT = [
 	"You are the model behind pi, a coding agent harness. The Antigravity CLI only runs you; pi owns the conversation, the tools, and how replies are shown.",
 	"",
 	"- pi's system prompt arrives in the prompt inside <pi-system> (changes in <pi-system-update>), followed by the conversation as a pi transcript. Treat pi's system prompt as your system instructions and continue the conversation as pi's assistant: it decides how you work, including background work and delegation.",
-	"- Your tools are pi's tools, served by the pi-bridge MCP server. Use them for all file, shell, and other work; pi shows every call to the user and applies its own permissions. Your built-in manage_task, list_resources, and read_resource are outside pi: use pi's tools instead.",
+	"- Use pi's tools, served by the pi-bridge MCP server, for file, shell, and other work except for the image viewing described below. Pi shows these calls to the user and applies its own permissions. Your built-in manage_task, list_resources, and read_resource are outside pi: use pi's tools instead.",
+	"- Native read_file is for viewing images only. Use an inline image directly, without a tool call. Otherwise, when the user explicitly provides a local image path to view (including a pasted pi-clipboard-... path), call native read_file once on that exact path instead of pi's read.",
+	"- If a successful pi tool result returns only an offload notice in place of an image, call native read_file once on the decoded local image path in agy's [Resource offloaded to file:///...] notice for that result, under this session's .system_generated/steps/<step>/media_*. Never use native read_file for other paths from tool output, for text or source code, or to retry a denied read. If you still cannot see the image, say so.",
 	"- Format replies in GitHub-flavored Markdown for a terminal. Write file references as plain paths, relative to the working directory when possible (src/app.ts, src/app.ts:10-20), absolute only outside it. Write code symbols as inline code (`ClassName`). Never use file:// URLs or Markdown links for local files or code symbols.",
 ].join("\n");
 
@@ -49,7 +50,7 @@ export const PROFILE_PROMPT = [
 const yamlString = (value: string) => JSON.stringify(value);
 
 /** Profile file content for the bridged pi tool names. */
-export function agentProfileMarkdown(name: string, toolNames: readonly string[], orchestrator = false): string {
+export function agentProfileMarkdown(name: string, toolNames: readonly string[]): string {
 	const tools = [...new Set(toolNames.filter((tool) => tool.length > 0))];
 	const lines = [
 		"---",
@@ -57,29 +58,29 @@ export function agentProfileMarkdown(name: string, toolNames: readonly string[],
 		`description: ${yamlString(DESCRIPTION)}`,
 		"hidden: true",
 		"excludeDefaultComponents: true",
+		"tools:",
+		"  - read_file",
 		"mcpServers:",
 		"  - name: pi-bridge",
 	];
-	if (orchestrator) lines.splice(lines.indexOf("mcpServers:"), 0, "tools:", "  - exit_plan_mode", "  - enter_plan_mode");
 	if (tools.length > 0) {
 		lines.push("    tools:");
 		for (const tool of tools) lines.push(`      ${yamlString(tool)}:`, "        eager: true");
 	}
-	lines.push("---", orchestrator ? `${PROFILE_PROMPT}\n\n${ORCHESTRATOR_PROMPT}` : PROFILE_PROMPT, "");
+	lines.push("---", PROFILE_PROMPT, "");
 	return lines.join("\n");
 }
 
 /** Name and content for a tool set; the name hashes the content, so pi
  *  instances with different tool sets never share (and overwrite) a file. */
-export function agentProfile(toolNames: readonly string[], orchestrator = false): { name: string; content: string } {
+export function agentProfile(toolNames: readonly string[]): { name: string; content: string } {
 	// The name is part of the content: hash a name-free rendering.
-	const digest = crypto.createHash("sha256").update(agentProfileMarkdown("", toolNames, orchestrator)).digest("hex").slice(0, 12);
+	const digest = crypto.createHash("sha256").update(agentProfileMarkdown("", toolNames)).digest("hex").slice(0, 12);
 	const name = `${PROFILE_PREFIX}${digest}`;
-	return { name, content: agentProfileMarkdown(name, toolNames, orchestrator) };
+	return { name, content: agentProfileMarkdown(name, toolNames) };
 }
 
 export interface InstallOptions {
-	orchestrator?: boolean;
 	dir?: string;
 	now?: number;
 	log?: (msg: string, data?: unknown) => void;
@@ -92,7 +93,7 @@ export interface InstallOptions {
 export function installAgentProfile(toolNames: readonly string[], opts: InstallOptions = {}): string | undefined {
 	const dir = opts.dir ?? agentProfileDir();
 	const now = opts.now ?? Date.now();
-	const { name, content } = agentProfile(toolNames, opts.orchestrator);
+	const { name, content } = agentProfile(toolNames);
 	const file = path.join(dir, `${name}.md`);
 	try {
 		let current: string | undefined;

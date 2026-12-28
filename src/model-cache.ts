@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { isAgyEffort, type AgyModelEntry } from "./models.js";
+import { isAgyEffort, isHiddenAgyModel, type AgyModelEntry } from "./models.js";
 
 export function modelCachePath(): string {
 	return path.join(getAgentDir(), "realagy", "models.json");
@@ -27,18 +27,21 @@ export function loadModelCache(file = modelCachePath()): AgyModelEntry[] | undef
 		const cache = data as { version?: unknown; models?: unknown };
 		if (cache.version !== 1 || !Array.isArray(cache.models) || cache.models.length === 0 || !cache.models.every(validEntry)) return undefined;
 		if (new Set(cache.models.map((entry: AgyModelEntry) => entry.id)).size !== cache.models.length) return undefined;
-		return cache.models;
+		const visible = cache.models.filter((entry: AgyModelEntry) => !isHiddenAgyModel(entry.full) && !isHiddenAgyModel(entry.id));
+		return visible.length > 0 ? visible : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
 export function saveModelCache(models: readonly AgyModelEntry[], file = modelCachePath()): void {
-	if (models.length === 0 || !models.every(validEntry) || new Set(models.map((entry) => entry.id)).size !== models.length) return;
+	if (models.length === 0 || !models.every(validEntry)) return;
+	const visible = models.filter((entry) => !isHiddenAgyModel(entry.full) && !isHiddenAgyModel(entry.id));
+	if (visible.length === 0 || new Set(visible.map((entry) => entry.id)).size !== visible.length) return;
 	const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(temp, JSON.stringify({ version: 1, models }), { mode: 0o600 });
+		fs.writeFileSync(temp, JSON.stringify({ version: 1, models: visible }), { mode: 0o600 });
 		fs.renameSync(temp, file);
 	} catch {
 		// A read-only or unavailable cache must not break live discovery.

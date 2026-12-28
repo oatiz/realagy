@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { AcpAuthError, parseAcpTurnUsage, translateError } from "../src/acp/connection.js";
+import { mapStopReason } from "../src/acp/events.js";
 import { JsonRpcResponseError, JsonRpcSession } from "../src/acp/jsonrpc.js";
 
 function session(opts: Partial<ConstructorParameters<typeof JsonRpcSession>[0]> = {}) {
@@ -84,4 +85,18 @@ test("auth errors point at agy sign-in and /realagy setup", () => {
 	assert.match(err.message, /not signed in.*Sign in with `agy`.*\/realagy setup/);
 	const typed = translateError("x", new JsonRpcResponseError({ code: -32601, message: "Method not found" }));
 	assert.equal((typed as JsonRpcResponseError).code, -32601);
+});
+
+test("unknown ACP stop reasons never report a successful answer", () => {
+	assert.equal(mapStopReason("end_turn").status, "OK");
+	assert.equal(mapStopReason("max_tokens").truncated, true);
+	const unknown = mapStopReason("new_stop_reason");
+	assert.equal(unknown.status, "ERROR");
+	assert.match(unknown.error ?? "", /stop reason/i);
+});
+
+test("sign-in diagnostics redact credentials in upstream details", () => {
+	const error = translateError("session/new", new JsonRpcResponseError({ code: -32000, message: "auth", data: { message: "api_key=fixture-only" } }));
+	assert.match(error.message, /sign-in required/);
+	assert.doesNotMatch(error.message, /fixture-only/);
 });

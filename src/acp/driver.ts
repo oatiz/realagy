@@ -389,7 +389,7 @@ export class AcpDriver implements TurnDriver {
 			this.#finishPrompt(turn);
 			// Exact per-call steps first; the turn-cumulative total is only a
 			// fallback for messages no step measurement covered.
-			this.#collectStepUsage(turn);
+			const collected = this.#collectStepUsage(turn);
 			if (result.usage && !turn.stepUsageSeen) this.#emit(turn, { type: "usage", usage: result.usage });
 			const mapped = mapStopReason(result.stopReason);
 			const aborted = mapped.aborted || turn.aborted;
@@ -399,8 +399,9 @@ export class AcpDriver implements TurnDriver {
 				response: turn.response.text,
 				usage: result.usage,
 				error: aborted ? undefined : mapped.error,
+				truncated: mapped.truncated,
 				aborted,
-			}, { collected: true });
+			}, collected);
 		} catch (err) {
 			if (turn.closed) return;
 			if (turn.aborted) this.#settleAborted(turn);
@@ -438,15 +439,14 @@ export class AcpDriver implements TurnDriver {
 		// lease could not be acquired; the full fallback is safer than a race.
 		const canReuse = !id || !this.#opts.sessionRetention || this.#opts.sessionRetention.acquire(id, conn.pid);
 		try {
-			if (id && canReuse && this.#liveSessions.has(id) && !this.#storeMissing(id)) {
-				turn.sessionId = id;
-				this.#log("session-reuse", { sessionId: id });
-				return "reused";
-			}
-			if (id && (!canReuse || this.#storeMissing(id))) {
+			if (id && (!canReuse || !this.#storeMatches(id, turn.request.expectedStep))) {
 				// session/load of an unknown id silently yields an empty session:
 				// never hand it a delta.
 				this.#log("session-lost", { sessionId: id });
+			} else if (id && this.#liveSessions.has(id)) {
+				turn.sessionId = id;
+				this.#log("session-reuse", { sessionId: id });
+				return "reused";
 			} else if (id) {
 				const mode = await conn.reopenSession(id, turn.request.cwd);
 				turn.sessionId = id;
@@ -477,12 +477,13 @@ export class AcpDriver implements TurnDriver {
 		}
 	}
 
-	/** True when the conversation store is known and has no `<id>.db`. */
-	#storeMissing(sessionId: string): boolean {
+	/** A Pi prefix cannot prove the mutable ACP database still ends at the same turn. */
+	#storeMatches(sessionId: string, expectedStep?: number): boolean {
 		const dir = this.#opts.conversationsDir?.();
-		if (!dir) return false;
+		if (!dir) return expectedStep === undefined;
 		const dbPath = conversationDbPath(dir, sessionId);
-		return !dbPath || !fs.existsSync(dbPath);
+		if (!dbPath) return false;
+		return expectedStep === undefined ? fs.existsSync(dbPath) : lastStepIdx(dbPath) === expectedStep;
 	}
 
 	#makeHandle(turn: ActiveTurn): TurnHandle {
@@ -957,16 +958,15 @@ export class AcpDriver implements TurnDriver {
 
 	// --- settling ----------------------------------------------------------------
 
-	#settle(turn: ActiveTurn, outcome: TurnOutcome, opts: { collected?: boolean } = {}): void {
+	#settle(turn: ActiveTurn, outcome: TurnOutcome, collected?: { maxIdx?: number }): void {
 		if (turn.closed) return;
 		const flushed = turn.response.flush();
 		if (flushed) this.#emit(turn, { type: "text", delta: flushed });
 		outcome.response = turn.response.text;
 		// Tokens spent by an aborted or failed prompt are still reported, and
 		// the store's progress lets an aborted turn be continued.
-		if (turn.promptStarted && !opts.collected) {
-			this.#collectStepUsage(turn);
-		}
+		const state = collected ?? (turn.promptStarted ? this.#collectStepUsage(turn) : undefined);
+		if (turn.finalPromptSent && state?.maxIdx !== undefined && state.maxIdx > turn.promptCursor) outcome.nativeStep = state.maxIdx;
 		outcome.promptDelivered = this.#promptDelivered(turn, outcome);
 		if (turn.createdSession && turn.sessionId) this.#opts.sessionRetention?.created(turn.sessionId, turn.conn?.pid);
 		if (turn.contextUsage) outcome.contextUsage = turn.contextUsage;

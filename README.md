@@ -1,6 +1,6 @@
 # realagy
 
-A minimal [pi](https://github.com/earendil-works/pi-coding-agent) provider for Google Antigravity. It runs the local Antigravity CLI as an ACP server (`agy acp`) and exposes the account's Gemini, Claude, and GPT models as ordinary `antigravity/*` pi models. The model works with pi's tools instead of agy's own, and pi keeps the transcript.
+A [Pi](https://github.com/earendil-works/pi-coding-agent) provider for Google Antigravity. The Parent Pi embeds a Broker that starts one local `agy acp` process on demand. The Parent and its Managed Workers can run concurrent turns in separate sessions. Each Pi keeps its own transcript and tools.
 
 | Document | For |
 | --- | --- |
@@ -18,7 +18,7 @@ agy                                   # sign in (or: agy acp --login)
 pi install git:github.com/st0nie/realagy
 ```
 
-realagy looks for `agy` in `AGY_BIN`, then on `PATH`, then at `~/.local/bin/agy`. It never installs agy or handles credentials, so pi's `/login` has nothing to configure for `antigravity`. If agy is missing or signed out, pi says so at startup; `/realagy setup` checks again and shows the install or sign-in steps. agy updates itself.
+Realagy looks for `agy` in `AGY_BIN`, then on `PATH`, then at `~/.local/bin/agy`. Run `/realagy setup` to check installation and sign-in. Pi does not store Antigravity credentials.
 
 Choose a model in pi's `/model` picker:
 
@@ -41,11 +41,13 @@ The catalog comes live from agy and depends on the account.
 | `/realagy usage` | Cache-hit rate for this session plus every quota group's 5-hour and weekly remaining share and reset times (from the live `agy acp` server, or `agy --print /usage`) |
 
 Quota is fetched only when you run `/realagy usage`. There is no engine switch, delegation tool, or global MCP registration.
-The last successful model catalog is cached in `~/.pi/agent/realagy/models.json` and loaded immediately on startup. Live discovery replaces it in the background; `/realagy refresh` requests another catalog without restarting agy. Without a valid cache, no models are shown until discovery succeeds. If discovery returns no models, try `/realagy refresh`; if it fails, run `/realagy setup`.
+Pi loads `~/.pi/agent/realagy/models.json` without starting `agy`. With no valid cache, startup runs discovery only if Pi explicitly targets `antigravity`. Otherwise, run `/realagy refresh` or `/realagy setup` to populate `/model`. With a cached catalog, the first Antigravity turn starts `agy` unless a command already started it.
 
 ## Pi tools and agy's own tools
 
-realagy starts agy with its own hidden agent profile, `~/.gemini/config/agents/realagy-<hash>.md`. It replaces agy's system prompt (Antigravity's identity, artifacts, IDE slash commands, and its rule to write every file and symbol as a `file://` link) with a short prompt of realagy's, and leaves the model with pi's tools only: agy's `read_file`, `run_command`, `write_file`, `edit_file`, subagents, and web search are gone. pi's tools stay direct tools, so their calls go through pi's permissions and show up as pi tool calls. File references arrive as plain paths (`src/app.ts:10-20`); a `file://` link a model still writes is rewritten to one while the reply streams. The profile is hidden from normal agy sessions (only `agy agents` lists it), changes only processes realagy starts, and is deleted after 7 days without use.
+By default, realagy uses one hidden profile at `~/.gemini/config/agents/realagy-<hash>.md`. Pi handles file and shell work, permissions, and orchestration. Realagy excludes `gemini-pro-orchestrator*` models. Tools added after startup and Worker-specific tools appear as ordinary Pi calls without restarting `agy`. The profile does not affect normal CLI sessions.
+
+The profile registers native `read_file` for viewing images only. An image already attached to a message or tool result needs no read. If the user supplies a local image path to inspect (including a pasted `pi-clipboard-…` screenshot), the model opens that exact path once with `read_file`, without a Pi `read` round trip. If a successful Pi tool returns only agy's offload notice for an image, the model uses `read_file` once on the generated media file. Text and code still use Pi tools. This is a prompt rule, not a filesystem restriction: the native tool itself is a general reader outside pi's permission hooks.
 
 When `agentProfile` is set to `false` in `/realagy settings` (or when the profile cannot be written) agy keeps its default agent. The model then sees pi's tools next to agy's built-in ones, since agy cannot switch its own tools off. realagy adds a short policy to agy's system prompt that asks the model to use pi's tools for reading files (images included), running commands, and changing files, to use pi's tools rather than its own for delegation, background work, and scheduling, and to write plain paths instead of `file://` links. agy's own tools still work when the model picks them, and pi always shows it:
 
@@ -75,11 +77,11 @@ A batch still running after 150 seconds returns `STILL RUNNING` with its outer `
 
 ## Interrupts and failures
 
-- Esc cancels the running Antigravity turn through ACP. agy keeps running, and the next prompt continues in the same session. agy is restarted only if it ignores the cancel for 10 seconds.
+- Esc cancels the current turn. If cancellation takes more than 10 seconds, the next turn opens a fresh session. Other sessions and the shared `agy` process keep running.
 - Starting a new prompt while Antigravity still waits on pi tool results (for example, after the tool calls were interrupted) ends that stale turn instead of waiting for it to time out.
 - When agy answers that its servers are busy ("high traffic"), the turn fails as an overload error, so pi retries it instead of keeping the notice as the answer.
 - If agy cannot start or exits mid-turn, the turn fails with the binary path, the exit code, and agy's last error line. The next prompt starts it again. There is no inactivity timeout by default; with `inactivityMin` set in `config.json`, a turn with no output for that many minutes is stopped, unless one of agy's own tools is still running.
-- After `/reload` or `pi -c`, realagy restores only the latest warm session on the current Pi branch, and only an exact unchanged transcript prefix reuses it. `/tree`, compaction, editing, or rollback invalidates that cache; the next prompt starts a new ACP session with one bounded replay of the selected Pi history. agy's SQLite conversation store is never forked or rewritten.
+- After `/reload` or `pi -c`, realagy checks the Pi session ID, transcript prefix, and last native step before it resumes a checkpoint. A fork, an older checkpoint without this information, or a changed database requires one bounded replay of the selected Pi history. `/tree`, compaction, edits, and rollback also invalidate the in-memory cache. realagy never rewrites or forks agy's database.
 
 ## Context windows, compaction bypass, and settings
 
@@ -92,8 +94,9 @@ By default, realagy unlocks Antigravity's full context window so Pi manages comp
 Out of the box (`noAutoCompaction: true`), realagy starts an embedded loopback Cloud Code reverse proxy and passes `--cloud_code_endpoint http://127.0.0.1:<port>` to `agy acp`. Only `fetchAvailableModels` is buffered: realagy captures each model's upstream `maxTokens` and `maxOutputTokens` for Pi, disables every `CASCADE_USE_EXPERIMENT_CHECKPOINTER*` configuration, and raises the catalog `maxTokens` clamp so Agy does not run local automatic compaction prematurely. Generation, authentication, quota calls, and streaming RPCs pass through unchanged. Existing `HTTP_PROXY` / `HTTPS_PROXY` and `NO_PROXY` settings are honored; no TLS CA, mitmproxy, or system proxy change is needed.
 
 
-With `noAutoCompaction: true` (the default), realagy derives a private agy executable in `~/.pi/agent/realagy/derived-bin/` with the context-window and per-input truncation gates unlocked. With `fullMcpOutput: true` (also the default), the same in-memory derivative additionally returns complete individual and `parallel` MCP tool results instead of agy's truncated preview. The two TypeScript patches compose before the derivative is signed, hash-verified, cached, and launched by absolute path; the source agy and `PATH` are never modified. Windows x64, Linux x64, and macOS arm64 are supported; macOS derivatives are ad-hoc signed locally after patching. Every source and patch combination is SHA-256 keyed, Go functions are resolved from `pclntab`, and instruction layouts must match the expected signatures. An unrecognized upgrade or unsupported architecture fails explicitly rather than applying fixed offsets. Disabling both patches uses the original agy. Authentication, telemetry, client identity, and request signing code remain untouched.
-Run `/realagy settings` (or edit `~/.pi/agent/realagy/config.json`) to toggle the compaction bypass (`noAutoCompaction`), complete MCP output (`fullMcpOutput`), and the Pi-only agent profile (`agentProfile`), or override Pi's reported global `contextWindow` and `maxOutputTokens`. Changes save atomically and apply without restarting Pi: model metadata refreshes immediately, and process-level changes (`noAutoCompaction`, `fullMcpOutput`, or `agentProfile`) restart `agy acp` cleanly for the next turn. Pi's effective context is always authoritative: exact-prefix turns reuse the native session, while compaction, edits, and `/tree` navigation rebuild it with one bounded `<pi_history>` replay (2.2 MB unlocked, 160 KB otherwise).
+Realagy derives a private executable in `~/.pi/agent/realagy/derived-bin/` on Windows x64, Linux x64, and macOS arm64. It raises the tool declaration budget and, by default, unlocks context and input limits and removes MCP output truncation. It verifies binary layouts and SHA-256 hashes and signs macOS derivatives locally. It never changes the installed `agy` or `PATH`.
+
+Run `/realagy settings` to change the process options or Pi's token limits. Model metadata updates immediately. The Broker waits for active sessions to finish before restarting with new process settings. Pi reuses the native session for exact-prefix turns. Compaction, edits, and `/tree` navigation trigger a bounded `<pi_history>` replay (2.2 MB unlocked, 160 KB otherwise).
 
 Realagy tracks ownership of new ACP sessions and, after a successful replacement and a seven-day retention period, removes the old session's conversation database and its SQLite sidecars when no live realagy/Pi or agy process holds a lease. A currently usable or resumed checkpoint stays protected; missing databases cause a fresh replay. Cleanup runs when realagy starts and after replacements, and waits for long-running instances and their agy processes to exit. Sessions resumed by another runtime are conservatively retained because another Pi session may reference them. Catalog-only sessions, existing sessions without an ownership record, and sessions created directly in agy are not cleaned. `brain` directories, images, and task logs are never removed. See [session retention](docs/architecture.md#owned-session-database-retention) for safety and recovery details.
 
@@ -124,12 +127,13 @@ The bypass does not increase real server-side model limits; when a conversation 
 | --- | --- | --- |
 | `noAutoCompaction` | `true` | Enable the loopback catalog proxy, derive the context-unlocked agy, disable Agy's local automatic compaction, and allow a 2.2 MB history replay |
 | `fullMcpOutput` | `true` | Add the MCP output-preview truncation patch to the same private agy derivative; supported on Windows x64, Linux x64, and macOS arm64 |
-| `agentProfile` | `true` | Run Agy with realagy's hidden Pi-only agent profile (`false` keeps Agy's default agent) |
+| `agentProfile` | `true` | Use Pi tools plus native `read_file` for user-supplied and offloaded images (`false` keeps Agy's default agent) |
 | `contextWindow` | *(model default)* | Optional positive integer overriding the context window reported to Pi for all models |
 | `contextWindowOverrides` | *(none)* | Optional map of exact Pi model IDs to positive-integer context windows; each match takes precedence over `contextWindow` |
 | `maxOutputTokens` | *(model default)* | Optional positive integer overriding the output limit reported to Pi for all models |
 | `maxOutputTokensOverrides` | *(none)* | Optional map of exact Pi model IDs to positive-integer output limits; each match takes precedence over `maxOutputTokens` |
 | `inactivityMin` | `0` | Minutes without agy output before the turn fails; `0` (the default) disables the guard. File-only (not in the settings menu) |
+| `idleShutdownMin` | `0` | Idle minutes before the Broker stops the shared `agy` process. `0` disables shutdown. File-only. |
 
 | Environment | Effect |
 | --- | --- |
@@ -154,14 +158,15 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 | `src/quota.ts`, `src/usage-trace.ts` | Cache/quota meter, quota-exhaustion notice, usage diagnostics |
 | `src/acp/setup.ts` | Finding `agy` and its data dir |
 | `src/acp/derived-agy.ts`, `context-unlock.ts`, `go-symbols.ts`, `output-patch.ts`, `binary-image.ts` | One SHA-256-keyed private agy derivative, Go `pclntab` symbol lookup, context-window/input unlock, target-preserving MCP output patch, ELF/PE/Mach-O inspection |
-| `src/acp/connection.ts`, `driver.ts`, `events.ts`, `jsonrpc.ts` | `agy acp` process, ACP protocol, serialized turns, frame mapping |
+| `src/broker/` | Shared backend, client drivers, discovery, transport, and session routing |
+| `src/acp/connection.ts`, `events.ts`, `jsonrpc.ts` | `agy acp` process, ACP protocol, and frame mapping |
 | `src/acp/catalog-proxy.ts` | Loopback Cloud Code proxy (default on), upstream limit capture, catalog compaction rewrite, upstream proxy support |
 | `src/acp/step-usage.ts` | Read-only exact per-model-call tokens and prompt-delivery evidence from agy's conversation store |
 | `src/agent-profile.ts`, `src/tool-policy.ts` | agy's custom agent profile (realagy's system prompt, eager pi tools) and the tool policy appended to it |
 | `src/native-tools.ts`, `src/acp/background.ts`, `src/background-card.ts` | Thinking lines and the live panel for agy's own tool calls; finished background work as a conversation card that wakes pi's agent |
 | `src/stream-sanitizer.ts`, `src/file-links.ts`, `src/frame-guard.ts`, `src/redact.ts` | Hiding injected `<SYSTEM_MESSAGE>` blocks, rewriting `file://` links to plain paths, dropping stdout noise, redacting secrets from logs and errors |
 | `tests/` | Vitest suites; `tests/helpers/fake-acp-server.mjs` stands in for agy |
-| `scripts/` | Live smokes and probes (spend account quota) |
+| `scripts/` | Offline upgrade diagnostics and live probes. Only live probes spend account quota. |
 
 ## Build
 
@@ -171,7 +176,7 @@ npm run check          # TypeScript + tests
 npm run smoke:pi       # load the extension through pi's real loader
 ```
 
-[docs/development.md](docs/development.md) has the live smokes and the conventions.
+See [offline upgrade checks](docs/development.md#compare-two-archived-agy-checks), live smokes, and conventions in [the development guide](docs/development.md).
 
 ## Protocol note
 

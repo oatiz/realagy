@@ -38,13 +38,21 @@ export function resolveAgyLaunch(source: string): AgyLaunch {
 	// Do not interpret substitutions, extra commands, arguments, or arbitrary
 	// environment assignments. An unrecognized wrapper must not be guessed.
 	const match = /^#!\/bin\/bash\r?\nAGY_CLI_DISABLE_AUTO_UPDATE="true"[ \t]+exec "([^"\r\n$`\\]+)"[ \t]+"\$@"[ \t]*(?:\r?\n)?$/.exec(content);
-	if (!match || match[1] !== target) return fail("unsupported command-wrapper contents");
+	const declaredTarget = match?.[1];
+	let declaredDirReal: string | undefined;
+	if (declaredTarget) {
+		try { declaredDirReal = fs.realpathSync(path.dirname(declaredTarget)); } catch { declaredDirReal = undefined; }
+	}
+	if (!declaredTarget || path.basename(declaredTarget) !== "antigravity" || declaredDirReal !== versionDir) {
+		return fail("unsupported command-wrapper contents");
+	}
 	try {
-		fs.accessSync(target, fs.constants.X_OK);
-		if (!fs.statSync(target).isFile()) return fail("native target is not a file");
+		fs.accessSync(declaredTarget, fs.constants.X_OK);
+		if (!fs.statSync(declaredTarget).isFile()) return fail("native target is not a file");
+		if (fs.realpathSync(declaredTarget) !== target) return fail("unsupported command-wrapper contents");
 	} catch (error) {
 		if (error instanceof Error && error.message.startsWith("Cannot resolve Homebrew agy wrapper")) throw error;
 		return fail("native target is missing or not executable");
 	}
-	return { bin: target, extraEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, wrapper: source };
+	return { bin: declaredTarget, extraEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, wrapper: source };
 }

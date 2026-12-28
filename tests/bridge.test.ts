@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import http from "node:http";
 import { bridgedPiTools, bridgeInputSchema, declaresToolArgument, dispatchablePiTool } from "../src/bridge-catalog.js";
-import { startMcpServer, TOKEN_HEADER } from "../src/mcp-server.js";
+import { startMcpServer, TOKEN_HEADER, type McpToolCallMeta } from "../src/mcp-server.js";
 
 test("bridge lists every model-facing pi tool, active or not, and dispatches only active ones", () => {
 	const tools = [
@@ -61,6 +61,32 @@ test("tools pi hides from the model are neither declared nor dispatched", () => 
 	}
 	assert.equal(dispatchablePiTool(tools, active, "read", { hidden }), false);
 	assert.equal(dispatchablePiTool(tools, active, "codemode", { hidden }), true);
+});
+
+test("situational extension tools hidden via prepareLoadout stay pre-declared in balanced/registered catalogs without allowing dispatch", () => {
+	const tools = [
+		{ name: "read", sourceInfo: { source: "builtin" } },
+		{ name: "bash", sourceInfo: { source: "builtin" } },
+		{ name: "codemode", exposure: "model-only", sourceInfo: { source: "builtin" } },
+		{ name: "herald", sourceInfo: { source: "ext:herald" } },
+		{ name: "herald_wait", sourceInfo: { source: "ext:herald" } },
+	];
+	const active = ["read", "bash", "codemode", "herald", "herald_wait"];
+	const hidden = new Set(["herald", "herald_wait"]);
+
+	// balanced and registered keep the catalog identical before and after unhiding so agy never respawns.
+	for (const catalog of ["balanced", "registered"] as const) {
+		assert.deepEqual(
+			bridgedPiTools(tools, active, { catalog, hidden }).map((t) => t.name),
+			bridgedPiTools(tools, active, { catalog }).map((t) => t.name),
+			catalog,
+		);
+	}
+	// active mode still narrows to currently declared tools only.
+	assert.deepEqual(bridgedPiTools(tools, active, { catalog: "active", hidden }).map((t) => t.name), ["read", "bash", "codemode"]);
+	// Dispatch remains blocked while hidden, and opens once unhidden.
+	assert.equal(dispatchablePiTool(tools, active, "herald_wait", { hidden }), false);
+	assert.equal(dispatchablePiTool(tools, active, "herald_wait"), true);
 });
 
 test("loopback MCP requires its token and lists/calls pi tools", async () => {
@@ -141,6 +167,59 @@ test("loopback MCP decodes request bodies whose multi-byte characters span netwo
 		});
 		assert.equal(status, 200);
 		assert.equal(received, "héllo 中文");
+	} finally {
+		await close();
+	}
+});
+
+test("loopback MCP extracts antigravity conversation_id metadata and defaults missing or invalid _meta to {}", async () => {
+	const seen: Array<McpToolCallMeta | undefined> = [];
+	const started = await startMcpServer({
+		listTools: () => [{ name: "echo", description: "echo", inputSchema: { type: "object" } }],
+		onToolCall: async (_id, _name, _args, _signal, meta) => {
+			seen.push(meta);
+			return { content: [{ type: "text", text: "ok" }] };
+		},
+	});
+	assert.equal(started.ok, true);
+	if (!started.ok) return;
+	const { port, token, close } = started.handle;
+	const url = `http://127.0.0.1:${port}/mcp`;
+	const call = (id: number, params: object) => fetch(url, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			accept: "application/json, text/event-stream",
+			[TOKEN_HEADER]: token,
+		},
+		body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params }),
+	});
+	try {
+		const r1 = await call(1, {
+			name: "echo",
+			arguments: {},
+			_meta: {
+				"antigravity.google/conversation_id": "conv-123",
+				"antigravity.google/root_conversation_id": "root-456",
+			},
+		});
+		assert.equal(r1.status, 200);
+		const r2 = await call(2, {
+			name: "echo",
+			arguments: {},
+			_meta: {
+				"antigravity.google/conversation_id": "",
+				"antigravity.google/root_conversation_id": 42,
+			},
+		});
+		assert.equal(r2.status, 200);
+		const r3 = await call(3, { name: "echo", arguments: {} });
+		assert.equal(r3.status, 200);
+		assert.deepEqual(seen, [
+			{ conversationId: "conv-123", rootConversationId: "root-456" },
+			{},
+			{},
+		]);
 	} finally {
 		await close();
 	}

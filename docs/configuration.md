@@ -12,7 +12,7 @@ User settings live in `~/.pi/agent/realagy/config.json` (under Pi's agent direct
 
 | Source | Holds | Takes effect |
 | --- | --- | --- |
-| `~/.pi/agent/realagy/config.json` | Compaction bypass (`noAutoCompaction`), full MCP output patch (`fullMcpOutput`), Pi-only agent profile (`agentProfile`), global and per-model token limits, file-only `inactivityMin`, `toolCatalog`, and `instructions` | Immediately on save in `/realagy settings` (`agy acp` restarts for process-level toggles; editing the file by hand applies on `/reload` or next Pi start) |
+| `~/.pi/agent/realagy/config.json` | Process settings, token limits, and file-only `inactivityMin`, `idleShutdownMin`, `toolCatalog`, and `instructions` | On save in `/realagy settings` for metadata, on the next backend start for process settings. Reload Pi after manual edits. |
 | Environment variables | `agy` binary path (`AGY_BIN`), data directory (`GEMINI_HOME`), usage trace log (`REALAGY_TRACE_USAGE`), upstream proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) | When Pi starts (or `/realagy setup` for `AGY_BIN` / `GEMINI_HOME`) |
 | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI's own settings (`queuedMessages`, native tool permissions) | When `agy acp` starts |
 
@@ -23,7 +23,7 @@ Run `/realagy settings` (or `/realagy` → **Settings**) to open the settings di
 Every change in `/realagy settings` is normalized and written atomically to `~/.pi/agent/realagy/config.json` with mode `0600` (parent directory `0700`):
 
 - Model metadata (`antigravity/*`) re-registers in Pi immediately.
-- Toggling `noAutoCompaction`, `fullMcpOutput`, or `agentProfile` restarts the background `agy acp` process cleanly (immediately when idle, or before the next turn).
+- When the Parent changes `noAutoCompaction`, `fullMcpOutput`, or `agentProfile`, the Broker stops the idle backend. If sessions are active, it sets `pendingRestart` and waits for them to finish. The next backend start uses the new settings.
 
 ```json
 {
@@ -46,26 +46,28 @@ Every change in `/realagy settings` is normalized and written atomically to `~/.
 | --- | --- | --- | --- |
 | `noAutoCompaction` | `boolean` | `true` | Start the loopback Cloud Code catalog proxy, disable `CASCADE_USE_EXPERIMENT_CHECKPOINTER*` in `fetchAvailableModels`, derive the context-unlocked `agy` binary (removing the 256K checkpoint ceiling and 64K-token / 192 KB `USER_INPUT` clamps), and raise the fresh `<pi_history>` replay budget from 160 KB to 2.2 MB so Pi owns compaction |
 | `fullMcpOutput` | `boolean` | `true` | Apply the MCP output-preview truncation patch to realagy's private derived `agy` binary so individual and `parallel` MCP tool results reach the model in full (Windows x64, Linux x64, macOS arm64) |
-| `agentProfile` | `boolean` | `true` | Launch `agy acp` with realagy's hidden custom agent profile (`--agent realagy-<hash>`), replacing Antigravity's system prompt and native tools with Pi's prompt and eager `pi-bridge` tools. `false` keeps Antigravity's default agent and appends a tool-policy prompt instead |
+| `agentProfile` | `boolean` | `true` | Launch `agy acp` with realagy's hidden custom agent profile (`--agent realagy-<hash>`), replacing Antigravity's system prompt and native tools with Pi's prompt and eager `pi-bridge` tools, with native `read_file` instructed to view only user-supplied local images or images offloaded from successful Pi tool results. `false` keeps Antigravity's default agent and appends a tool-policy prompt instead |
 | `contextWindow` | `number` | *(model default)* | Optional positive integer overriding the global fallback context window (in tokens) reported to Pi |
 | `contextWindowOverrides` | `Record<string, number>` | *(none)* | Optional map of exact Pi model IDs to positive integer context windows; takes precedence over `contextWindow` |
 | `maxOutputTokens` | `number` | *(model default)* | Optional positive integer overriding the global fallback max output token limit reported to Pi |
 | `maxOutputTokensOverrides` | `Record<string, number>` | *(none)* | Optional map of exact Pi model IDs to positive integer max output limits; takes precedence over `maxOutputTokens` |
-| `toolCatalog` | `"balanced"` \| `"active"` \| `"registered"` | `"balanced"` | Which inactive pi tools the bridge pre-declares to agy (agy keeps a session's tool list, so only pre-declared tools can be activated without a respawn). `balanced`: every tool an extension may activate later, and pi's core builtins (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`) only while active. `active`: only active tools, the smallest prompt; each activation then respawns agy before the next turn (the warm session resumes). `registered`: every model-facing tool, core builtins included (realagy's earlier behavior). Tools pi hides from the model (codemode's `only` mode) are never declared. File-only |
-| `instructions` | `string` | *(none)* | Your own rules for agy models, appended to agy's system prompt after realagy's tool policy as `<user-instructions>` (with or without the agent profile), for example `"Ask before starting background tasks."` or `"Batch independent tool calls with parallel."`. realagy's own prompt only states how pi's tools are reached and leaves how to work to pi's system prompt, so use this for preferences specific to agy models. Changing it respawns agy before the next turn. File-only |
+| `toolCatalog` | `"balanced"` \| `"active"` \| `"registered"` | `"balanced"` | Select the Parent's direct tools at backend startup. `balanced` includes inactive extension tools but excludes inactive core builtins. `active` includes only active tools. `registered` includes all model-facing tools. Clients use `pi_call_tool` for additional active tools without restarting `agy`. File-only. |
+| `instructions` | `string` | *(none)* | Append preferences for Antigravity models to the tool policy as `<user-instructions>` with or without the custom profile. File-only. |
 | `inactivityMin` | `number` | `0` | Inactivity guard in minutes, disabled by default (`0`). With a positive value, if `agy` streams no output for this long (and no tool call is running), the turn fails with "Antigravity produced no output…". Keep it off or high for models that generate very large single tool payloads silently. File-only: not shown in the `/realagy settings` menu, but preserved when the menu saves |
+| `idleShutdownMin` | `number` | `0` | Stop the shared `agy` process after this many idle minutes. The Broker stays available and starts `agy` on demand. `0` disables idle shutdown. File-only. |
 
 ### Validation and fallback rules
 
 - If `config.json` does not exist, cannot be read, or contains invalid JSON, realagy uses `{ noAutoCompaction: true, fullMcpOutput: true, agentProfile: true }`.
 - Non-boolean values for `noAutoCompaction`, `fullMcpOutput`, or `agentProfile` fall back to `true`.
 - Token limits must be positive safe integers (or numeric strings with optional commas, underscores, or spaces, such as `"1,048,576"`). Zero, negative, non-integer, or empty values are ignored and omitted when saving.
-- `inactivityMin` must be a positive safe integer (or numeric string); the literal number `0` is also accepted and disables the inactivity guard. Other values are ignored.
+- `inactivityMin` and `idleShutdownMin` accept positive safe integers or equivalent numeric strings. The number `0` disables the corresponding timer. Realagy ignores invalid values.
 - `toolCatalog` must be one of `balanced`, `active`, or `registered`; other values fall back to `balanced`.
 - `instructions` must be a string; line endings are normalized and surrounding whitespace is trimmed. An empty string is dropped.
-- File-only keys (`inactivityMin`, `toolCatalog`, `instructions`) are preserved when `/realagy settings` saves; edit them in the file and run `/reload`.
+- `/realagy settings` preserves file-only keys (`inactivityMin`, `idleShutdownMin`, `toolCatalog`, `instructions`). Edit them in the file and run `/reload`.
 - Unknown keys in `config.json` are ignored and stripped the next time `/realagy settings` saves the file.
 - When `noAutoCompaction` or `fullMcpOutput` is enabled, realagy must be able to derive and verify the patched `agy` binary for the current platform (Windows x64 PE, Linux x64 ELF, or macOS arm64 Mach-O). If an unsupported architecture or unrecognized binary layout is encountered, startup fails closed rather than running an unverified binary; disable the corresponding toggle only if you intentionally want the stock `agy` behavior.
+- The 1.6.4 adapter has been checked with one macOS arm64 build. Use `AGY_BIN` to select a pinned executable. The source check still applies when both options are off. The Pi model limits describe the model to Pi. They do not enforce a per-request spending or generation cap in agy.
 
 ## Model token limits and overrides
 
@@ -94,6 +96,8 @@ Token limit overrides only change the metadata reported to Pi. They do not incre
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `AGY_BIN` | *(unset)* | Explicit path to the `agy` executable (`~/` is expanded). Checked before `PATH` and `~/.local/bin/agy` (`agy.exe` on Windows). If `AGY_BIN` is set to a missing or non-executable file, setup fails explicitly instead of falling back to `PATH` |
+| `REALAGY_BROKER_FILE` | *(unset)* | Absolute path to a Broker descriptor. Takes precedence over Herald discovery. |
+| `PI_HERALD_CHILD`, `PI_HERALD_OWNER_PID` | *(unset)* | With `PI_HERALD_CHILD=1`, a Managed Worker uses the owner PID to find the Parent's descriptor. It does not start its own `agy` if discovery fails. |
 | `GEMINI_HOME` | `~/.gemini` | Base directory for Antigravity CLI state: `<GEMINI_HOME>/antigravity-cli` (conversations, brain, logs, `settings.json`) and `<GEMINI_HOME>/config/agents` (hidden agent profiles) |
 | `REALAGY_TRACE_USAGE` | *(unset)* | Set to `1` (or any non-empty value other than `0` or `false`) to append JSONL diagnostic events to `~/.pi/agent/realagy/usage-trace.jsonl`, or set to an absolute path to write to that file. Logs turn plans, token counts, binary derivation, catalog proxy rewrites, and session retention actions; never logs prompt or tool content |
 | `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy` | *(unset)* | Upstream HTTP(S) proxy URL used by the loopback Cloud Code catalog proxy when forwarding to `https://daily-cloudcode-pa.googleapis.com` (`HTTPS_PROXY` takes precedence over `HTTP_PROXY` for HTTPS targets) |
@@ -104,7 +108,8 @@ Token limit overrides only change the metadata reported to Pi. They do not incre
 | Path | Purpose |
 | --- | --- |
 | `~/.pi/agent/realagy/config.json` | User configuration written by `/realagy settings` (`0600`) |
-| `~/.pi/agent/realagy/derived-bin/agy-<sha256>-<patches>[.exe]` | Private patched `agy` executable and its `.sha256` sidecar. Keyed by source binary SHA-256 and enabled patch set (`context-unlock`, `full-mcp-output`); older derivatives are pruned automatically, and the installed `agy` binary is never modified |
+| `~/.pi/agent/realagy/brokers/pid-<pid>.json` | Parent Broker descriptor (`0600`) with the local endpoint and a 256-bit authentication token. Keep this file private. |
+| `~/.pi/agent/realagy/derived-bin/<slot>/agy-<sha256>-<revision>-<patches>[.exe]` | Private executable and `.sha256` sidecar. Each absolute CLI path and switch combination gets a separate slot. On upgrade, realagy prunes obsolete derivatives only in that slot. Existing flat cache files are left alone. |
 | `~/.pi/agent/realagy/usage-trace.jsonl` | Default diagnostic log file when `REALAGY_TRACE_USAGE=1` |
 | `~/.gemini/config/agents/realagy-<hash>.md` | Hidden custom agent profile written when `agentProfile: true` (`GEMINI_HOME` respected). Keyed by bridged tool set hash so concurrent Pi instances with different tool loadouts do not collide; refreshed on each turn and deleted after 7 days without use |
 | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI settings (`GEMINI_HOME` respected). On startup, if `queuedMessages` is unset or empty, realagy sets `"queuedMessages": "send-immediately"` (following symlinks and leaving existing values or malformed JSON untouched) so mid-turn Pi steering interrupts immediately |

@@ -15,6 +15,7 @@ vi.mock("../src/acp/go-symbols.js", () => ({
 		["serializers.DefaultSerializer.stepToMessage", { entryOff: 0x700, size: 48 }],
 	]),
 }));
+import { inspectExecutableHeader } from "../src/acp/binary-image.js";
 import { AGY_PATCH_REVISION, deriveAgy } from "../src/acp/derived-agy.js";
 import { patchAgyMcpOutput } from "../src/acp/output-patch.js";
 const selectors = JSON.parse(fs.readFileSync(new URL("./fixtures/mcp-limit-selectors-1.5.9.json", import.meta.url), "utf8")) as Array<{ platform: string; kind: string; native: string }>;
@@ -130,4 +131,31 @@ test("a patch that does not apply is an error and writes nothing", async () => {
 	const c = setup(Buffer.from("#!/bin/sh\n"));
 	await assert.rejects(deriveAgy(c.sourcePath, { fullMcpOutput: false, cacheDir: c.cacheDir }));
 	assert.equal(fs.existsSync(c.cacheDir), false);
+});
+
+test("inspectExecutableHeader validates ELF, PE32+, and Mach-O headers against fileSize", () => {
+	const elf = fixture();
+	assert.deepEqual(inspectExecutableHeader(elf.subarray(0, 64), elf.length), { format: "elf", arch: "x64" });
+	assert.throws(() => inspectExecutableHeader(elf.subarray(0, 64), 64), /Invalid agy ELF program header table/);
+
+	const pe = Buffer.alloc(0x200);
+	pe.write("MZ", 0, "ascii");
+	pe.writeUInt32LE(0x80, 0x3c);
+	pe.write("PE\0\0", 0x80, "ascii");
+	pe.writeUInt16LE(0xaa64, 0x84);
+	pe.writeUInt16LE(1, 0x86);
+	pe.writeUInt16LE(0x20, 0x94);
+	pe.writeUInt16LE(0x20b, 0x98);
+	assert.deepEqual(inspectExecutableHeader(pe, 0x1000), { format: "pe", arch: "arm64" });
+	assert.throws(() => inspectExecutableHeader(pe.subarray(0, 0xb8), 0xb8), /Invalid agy PE section table/);
+
+	const macho = Buffer.alloc(64);
+	macho.writeUInt32LE(0xfeedfacf, 0);
+	macho.writeUInt32LE(0x0100000c, 4);
+	macho.writeUInt32LE(1, 16);
+	macho.writeUInt32LE(128, 20);
+	assert.deepEqual(inspectExecutableHeader(macho, 256), { format: "macho", arch: "arm64" });
+	assert.throws(() => inspectExecutableHeader(macho, 64), /Invalid agy Mach-O load commands/);
+
+	assert.throws(() => inspectExecutableHeader(Buffer.from("#!/bin/sh\n"), 10), /Unsupported agy binary/);
 });

@@ -50,6 +50,8 @@ test("missing native target is actionable; unrelated shell scripts are left alon
 	assert.throws(() => resolveAgyLaunch(f.link), /native target is missing or not executable/);
 	const script = path.join(f.root, "custom-agy"); fs.writeFileSync(script, "#!/bin/sh\n", { mode: 0o755 });
 	assert.deepEqual(resolveAgyLaunch(script), { bin: script });
+	fs.symlinkSync(script, f.target);
+	assert.throws(() => resolveAgyLaunch(f.link), /unsupported command-wrapper contents.*AGY_BIN/);
 });
 
 test("driver derives the native Homebrew target and forwards its updater environment", async () => {

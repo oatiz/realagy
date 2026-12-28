@@ -33,6 +33,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "bun run build && bun run test",
+    "upgrade:check": "vitest run tests/upgrade-triage.test.ts",
+    "upgrade:triage": "node scripts/upgrade-triage.mjs",
+    "formal:check": "node formal/run-all.mjs --fast",
+    "formal:full": "node formal/run-all.mjs",
+    "check:all": "bun run check && bun run formal:check",
     "smoke:pi": "pi -ne -e ./extensions --list-models antigravity",
     "smoke:live": "tsx scripts/smoke-acp.mts"
   },

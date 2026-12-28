@@ -10,6 +10,7 @@ import { buildGoFunctions, findGoText, type GoFunctions } from "./go-symbols.js"
 const FUNC_OFFERS = "model.SelectorModel.offersContextWindow";
 const FUNC_STORE_CW = "store.(*Store).ContextWindow";
 const FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice";
+const FUNC_AUTO_WINDOW = "store.(*Store).AutoCompactWindow";
 const FUNC_CHECKPOINT = "utils.GetCheckpointConfig";
 const FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig";
 const FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey";
@@ -30,7 +31,7 @@ const ONEHARNESS_BEQ_WORD = 0x540000c0;
 const ONEHARNESS_BEQ_PATCHED = 0x54000060;
 
 export interface ContextUnlockGate {
-	gate: "1" | "2" | "3A" | "3B" | "4A" | "4B";
+	gate: "1" | "2" | "3A" | "3B" | "4A" | "4B" | "auto-checkpoint" | "step-compaction";
 	changed: boolean;
 	detail: string;
 }
@@ -497,6 +498,47 @@ function gate4b(layout: Layout): ContextUnlockGate {
 	return { gate: "4B", changed, detail: `${FUNC_ONEHARNESS_STEP}: USER_INPUT uses zero token limit` };
 }
 
+// 1.6.4 uses native window resolution instead of the old UI selector. Its
+// automatic hooks read separate local controls: a checkpoint enable bit and a
+// mechanical compaction threshold. Select the existing disabled path in each
+// hook, without changing the model configuration, error handlers or manual UI.
+const AUTO_HOOKS = [
+	{
+		gate: "auto-checkpoint", name: "checkpoint.shouldCheckpoint", size: 384,
+		start: 32, load: 44, exit: 320,
+		guard: Buffer.from("050900b4a66040f9c60800b4c600403986080036", "hex"),
+		returns: Buffer.from("e0031faae1031faae2031faafd835ff8fe0745f8c0035fd6", "hex"),
+	},
+	{
+		gate: "step-compaction", name: "stepcompactor.CompactIfNeeded", size: 5120,
+		start: 52, load: 72, exit: 2428,
+		guard: Buffer.from("620000b4460840f902000014e6031faa660000b4c60c40b902000014e6031faae603062a264900b4034900b4673440f9c74800b4", "hex"),
+		returns: Buffer.from("e0031faae1031faae2031faafdfb7fa9ff431891c0035fd6", "hex"),
+	},
+] as const;
+
+function autoCompactionGates(layout: Layout): ContextUnlockGate[] {
+	const window = functionBody(layout, FUNC_STORE_CW, 0);
+	const auto = required(layout, FUNC_AUTO_WINDOW);
+	if (window.body.length !== 64 || auto.size !== 400 || layout.functions.has(FUNC_STORE_CHOICE)
+		|| decodeBlTarget(window.va + 24, window.body.readUInt32LE(24)) !== layout.textVa + auto.entryOff) {
+		fail("unverified native context window layout");
+	}
+	required(layout, FUNC_ONEHARNESS_STEP);
+	return AUTO_HOOKS.map(({ gate, name, size, start, load, exit, guard, returns }) => {
+		const { body } = functionBody(layout, name, 0);
+		const disabled = Buffer.from(guard);
+		disabled.writeUInt32LE(0xaa1f03e6, load - start); // mov x6, xzr
+		const site = body.subarray(start, start + guard.length);
+		const changed = site.equals(guard);
+		if (body.length !== size || (!changed && !site.equals(disabled)) || !body.subarray(exit, exit + returns.length).equals(returns)) {
+			fail(`${name}: unverified local compaction guard or exit`);
+		}
+		if (changed) disabled.copy(site);
+		return { gate, changed, detail: `${name}: use native no-compaction exit` };
+	});
+}
+
 /** Apply every context gate to a copy of `source`; the source Buffer is untouched. */
 export function patchAgyContextUnlock(source: Buffer): ContextUnlockResult {
 	const text = findGoText(source);
@@ -507,6 +549,12 @@ export function patchAgyContextUnlock(source: Buffer): ContextUnlockResult {
 		textOff: text.textOff,
 		arch: text.arch,
 	};
+	// 1.5.23 also has AutoCompactWindow but still uses the selector UI.
+	if (!layout.functions.has(FUNC_OFFERS) && layout.functions.has(FUNC_AUTO_WINDOW)) {
+		if (text.format !== "macho" || text.arch !== "arm64") fail("unverified native context window platform");
+		const gates = [...autoCompactionGates(layout), gate3a(layout), gate4a(layout), gate4b(layout)];
+		return { data: layout.data, format: text.format, arch: text.arch, gates };
+	}
 	const serverOnly = !layout.functions.has(FUNC_OFFERS) && !layout.functions.has(FUNC_STORE_CW);
 	const patches = serverOnly ? [gate3a, gate3b, gate4a, gate4b] : [gate1, gate2, gate3a, gate3b, gate4a, gate4b];
 	const gates = patches.map((patch) => patch(layout));

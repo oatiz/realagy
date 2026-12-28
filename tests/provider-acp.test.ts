@@ -19,7 +19,7 @@ import { AcpDriver } from "../src/acp/driver.js";
 import { createStreamSimple, failParkedCalls, ToolRoundTrips, type AcpSessions } from "../src/provider.js";
 import { toPiModel } from "../src/models.js";
 import { TEST_MODELS } from "./helpers/model-fixtures.js";
-import { MAX_TRANSCRIPT_BYTES, type WarmSession } from "../src/transcript.js";
+import { MAX_TRANSCRIPT_BYTES, restoreWarmSessions, WARM_SESSION_ENTRY, type WarmSession } from "../src/transcript.js";
 
 type WireRequest = { id?: number; method: string; params: Record<string, any> };
 
@@ -45,6 +45,7 @@ function harness() {
 		bin: process.execPath,
 		binArgs: [path.join(process.cwd(), "tests/helpers/fake-acp-server.mjs"), capture],
 		extraEnv: { FAKE_ACP_DB_DIR: dbDir, FAKE_ACP_RESUME: "1" },
+		conversationsDir: () => dbDir,
 	});
 	const roundTrips = new ToolRoundTrips(driver);
 	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
@@ -73,6 +74,72 @@ function harness() {
 	const waitForPrompts = (count: number) => vi.waitFor(() => assert.equal(prompts().length, count), { timeout: 5000 });
 	return { driver, roundTrips, sessions, persisted, turn, prompts, sessionNews, waitForPrompts, dbDir };
 }
+
+test("a matching persisted checkpoint resumes with only the new input after an ACP restart", async () => {
+	const h = harness();
+	try {
+		const head = [system(), user("remember this")];
+		const first = await h.turn(head);
+		const data = { ...h.persisted[0], piSessionId: "pi-a" };
+		await h.driver.restart();
+		h.sessions.warm = restoreWarmSessions([{ type: "custom", customType: WARM_SESSION_ENTRY, data }], "pi-a").warm;
+		const next = await h.turn([...head, first.message, user("new input")]);
+		assert.equal(next.reason, "stop");
+		assert.deepEqual(h.prompts()[1], { sessionId: "session-1", text: "new input", resource: undefined });
+		assert.equal(h.sessionNews(), 1);
+	} finally { await h.driver.close(); }
+});
+
+test.each(["abandoned branch", "[prompt-failure]"])("a restored checkpoint rejects a native session advanced by %s", async (extra) => {
+	const h = harness();
+	try {
+		const head = [system(), user("first request")];
+		const first = await h.turn(head);
+		const checkpoint = h.persisted[0]!;
+		head.push(first.message);
+		const other = await h.turn([...head, user(extra)]);
+		assert.equal(other.reason, extra === "[prompt-failure]" ? "error" : "stop");
+		assert.equal(h.prompts()[1].sessionId, checkpoint.sessionId);
+
+		h.sessions.warm = checkpoint;
+		const selected = [...head, user("branch B")];
+		const next = await h.turn(selected);
+		const sent = h.prompts()[2];
+		assert.notEqual(sent.sessionId, checkpoint.sessionId);
+		assert.match(sent.text, /<pi_history>[\s\S]*first request[\s\S]*branch B$/);
+		assert.ok(!sent.text.includes(extra));
+		await h.turn([...selected, next.message, user("next")]);
+		assert.equal(h.prompts()[3].text, "next");
+		assert.equal(h.sessionNews(), 2);
+	} finally { await h.driver.close(); }
+});
+
+test("a failure before delivery retries with a verified delta, not a history replay", async () => {
+	const h = harness();
+	try {
+		const head = [system(), user("first request")];
+		const first = await h.turn(head);
+		const next = [...head, first.message, user("retry")];
+		vi.spyOn(h.driver, "run").mockRejectedValueOnce(new Error("offline before prompt"));
+		assert.equal((await h.turn(next)).reason, "error");
+		assert.equal((await h.turn(next)).reason, "stop");
+		assert.deepEqual(h.prompts()[1], { sessionId: "session-1", text: "retry", resource: undefined });
+		assert.equal(h.sessionNews(), 1);
+	} finally { await h.driver.close(); }
+});
+
+test("ACP max_tokens preserves partial text and reports length to Pi", async () => {
+	const h = harness();
+	try {
+		const { message, reason } = await h.turn([system(), user("Answer [max-tokens]")]);
+		assert.equal(reason, "length");
+		assert.equal(message.stopReason, "length");
+		assert.ok(message.content.some((block) => block.type === "text" && block.text === "OK"));
+		assert.equal(h.prompts().length, 1);
+	} finally {
+		await h.driver.close();
+	}
+});
 
 test("01a1af56: Esc during a streaming reply on the first turn, then `continue`, reuses the session", async () => {
 	const h = harness();
@@ -290,5 +357,75 @@ test("switching to agy mid-session sends one bounded replay, then stays warm", a
 		assert.deepEqual(h.prompts().at(-1), { sessionId: "session-1", text: "next", resource: undefined });
 	} finally {
 		await h.driver.close();
+	}
+});
+
+test("mid-turn tool model switch (exit_plan_mode) cancels the parked ACP prompt, reconfigures model on the same session, and delivers toolResult delta", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "realagy-model-switch-acp-"));
+	const capture = path.join(dir, "requests.ndjson");
+	const dbDir = path.join(dir, "conversations");
+	fs.mkdirSync(dbDir);
+	fs.writeFileSync(capture, "");
+	const driver = new AcpDriver({
+		bin: process.execPath,
+		binArgs: [path.join(process.cwd(), "tests/helpers/fake-acp-server.mjs"), capture],
+		extraEnv: { FAKE_ACP_DB_DIR: dbDir, FAKE_ACP_RESUME: "1" },
+	});
+	const roundTrips = new ToolRoundTrips(driver);
+	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
+	const sessions: AcpSessions = {};
+	const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions, replayBudgetBytes: () => MAX_TRANSCRIPT_BYTES });
+	const planner = toPiModel(TEST_MODELS.find((entry) => entry.id === "gemini-3-8-flash")!);
+	const executor = toPiModel(TEST_MODELS.find((entry) => entry.id === "claude-sonnet-5-5")!);
+	const wire = () => fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as WireRequest);
+
+	try {
+		const u1 = user("Plan the migration [hang]");
+		const step1Events: AssistantMessageEvent[] = [];
+		const step1Promise = (async () => {
+			for await (const event of stream(planner, ctx([system(["bash", "read", "exit_plan_mode"]), u1]), { cwd: process.cwd(), reasoning: "medium" } as never)) {
+				step1Events.push(event);
+			}
+		})();
+		await vi.waitFor(() => assert.equal(wire().filter((r) => r.method === "session/prompt").length, 1), { timeout: 5000 });
+
+		const parked = roundTrips.onToolCall("tc-exit", "exit_plan_mode", { plan: "1. Migrate schema" }, new AbortController().signal);
+		await step1Promise;
+		const step1Done = step1Events.at(-1)!;
+		assert.equal(step1Done.type, "done");
+		if (step1Done.type !== "done") throw new Error("expected toolUse");
+
+		const rejection = assert.rejects(parked, /aborted|ended/);
+		const r1 = toolResult("tc-exit", "exit_plan_mode", "Plan mode is off: execution now runs on claude-sonnet-5-5:high.");
+		const step2Events: AssistantMessageEvent[] = [];
+		for await (const event of stream(
+			executor,
+			ctx([system(["bash", "read", "exit_plan_mode"]), u1, step1Done.message, r1]),
+			{ cwd: process.cwd(), reasoning: "high" } as never,
+		)) {
+			step2Events.push(event);
+		}
+		await rejection;
+		const step2Done = step2Events.at(-1)!;
+		assert.equal(step2Done.type, "done");
+		if (step2Done.type === "done") assert.equal(step2Done.message.model, "claude-sonnet-5-5");
+
+		const requests = wire();
+		const modelConfigs = requests
+			.filter((r) => r.method === "session/set_config_option" && r.params.configId === "model")
+			.map((r) => ({ sessionId: r.params.sessionId, value: r.params.value }));
+		assert.deepEqual(modelConfigs, [
+			{ sessionId: "session-1", value: "gemini-3.8-flash-medium" },
+			{ sessionId: "session-1", value: "claude-sonnet-5-5-high" },
+		]);
+		assert.equal(requests.filter((r) => r.method === "session/cancel").length, 1);
+		assert.equal(requests.filter((r) => r.method === "session/new").length, 1, "reuses session-1 across model handoff");
+		const prompts = requests.filter((r) => r.method === "session/prompt");
+		assert.equal(prompts.length, 2);
+		const handoff = JSON.stringify(prompts[1].params.prompt);
+		assert.equal(handoff.split("Plan mode is off:").length - 1, 1);
+		assert.ok(!handoff.includes("Plan the migration"));
+	} finally {
+		await driver.close();
 	}
 });

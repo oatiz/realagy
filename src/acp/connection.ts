@@ -56,6 +56,21 @@ export interface PermissionResponse {
 	outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
 }
 
+export interface AcpPermissionRequest {
+	readonly sessionId: string | null;
+	readonly toolCall?: {
+		readonly toolCallId?: string;
+		readonly name?: string;
+		readonly rawInput?: Record<string, unknown>;
+	};
+	readonly options: ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>;
+}
+
+export interface AcpSessionRequestOptions {
+	systemPromptAppend?: string;
+	mcpServers?: AcpMcpServer[];
+}
+
 /** Auth failed (-32000). The message carries the remediation the server
  *  provided plus the sign-in pointer. */
 export class AcpAuthError extends Error {
@@ -93,6 +108,11 @@ export interface AcpConnectionOptions {
 	 *  "auto" selects the first allow option, "deny" the first reject option.
 	 *  Absent = deny (fail closed). */
 	permissions?: () => "auto" | "deny";
+	/** Session-aware permission handler. When provided, overrides `permissions`.
+	 *  Throws fail closed to `{ outcome: { outcome: "cancelled" } }`. */
+	onPermissionRequest?: (req: AcpPermissionRequest) => PermissionResponse | Promise<PermissionResponse>;
+	/** When true, drop `session/update` notifications lacking a non-empty `sessionId`. */
+	requireSessionId?: boolean;
 }
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -109,9 +129,11 @@ export class AcpConnection {
 	#child: ChildProcess | undefined;
 	#rpc: JsonRpcSession | undefined;
 	#stderrTail = "";
-	#exited = false;
+	#processExited = false;
+	#transportFailed = false;
+	#transportFailureReason?: string;
 	#killed = false;
-	#suppressUpdates = false;
+	#loadingSessions = new Set<string>();
 	#canResume = false;
 	#serverVersion: string | undefined;
 	#exitPromise: Promise<void>;
@@ -122,7 +144,7 @@ export class AcpConnection {
 	}
 
 	get alive(): boolean {
-		return this.#child !== undefined && !this.#exited && !this.#killed;
+		return this.#child !== undefined && !this.#processExited && !this.#transportFailed && !this.#killed;
 	}
 
 	get pid(): number | undefined {
@@ -164,7 +186,7 @@ export class AcpConnection {
 		// (server died mid-handshake) is uncaught and kills pi.
 		child.stdin?.on("error", (err) => {
 			this.#opts.log("stdin-error", { message: redactText(err.message) });
-			this.#finish(`stdin closed: ${err.message}`, null, null);
+			this.#failTransport(`stdin closed: ${err.message}`);
 		});
 
 		const rpc = new JsonRpcSession({
@@ -176,8 +198,7 @@ export class AcpConnection {
 				// The session already aborted its pending requests with the typed
 				// reason. A flooder is broken or hostile: take the whole group down.
 				this.#opts.log("frame-overflow", { detail });
-				this.#finish(`stdout frame overflow: ${detail}`, null, null);
-				this.#signalGroup("SIGKILL");
+				this.#failTransport(`stdout frame overflow: ${detail}`, true);
 			},
 		});
 		this.#rpc = rpc;
@@ -188,7 +209,8 @@ export class AcpConnection {
 		});
 		child.on("error", (err) => {
 			this.#opts.log("spawn-error", { message: redactText(err.message) });
-			this.#finish(`cannot run ${this.#opts.bin}: ${err.message}`, null, null);
+			// Errors after spawn (for example a failed kill) do not prove exit.
+			if (child.pid === undefined) this.#finish(`cannot run ${this.#opts.bin}: ${err.message}`, null, null);
 		});
 		let closeTimer: ReturnType<typeof setTimeout> | undefined;
 		const exited = (code: number | null, signal: NodeJS.Signals | null): void => {
@@ -222,10 +244,10 @@ export class AcpConnection {
 		this.#opts.log("initialized", { version: this.#serverVersion, resume: this.#canResume });
 	}
 
-	async newSession(cwd: string): Promise<AcpSessionInfo> {
+	async newSession(cwd: string, opts?: AcpSessionRequestOptions): Promise<AcpSessionInfo> {
 		const result = (await this.request(
 			"session/new",
-			{ cwd, mcpServers: this.#mcpServers(), ...this.#meta() },
+			{ cwd, mcpServers: this.#mcpServers(opts), ...this.#meta(opts) },
 			SESSION_OP_TIMEOUT_MS,
 		)) as Record<string, unknown> | undefined;
 		const sessionId = result?.sessionId;
@@ -246,19 +268,24 @@ export class AcpConnection {
 
 	/** Reopen a persisted session: `session/resume` when advertised (no
 	 *  history replay), else `session/load` with its replay dropped. */
-	async reopenSession(sessionId: string, cwd: string): Promise<"resumed" | "loaded"> {
-		const params = { sessionId, cwd, mcpServers: this.#mcpServers(), ...this.#meta() };
+	async reopenSession(sessionId: string, cwd: string, opts?: AcpSessionRequestOptions): Promise<"resumed" | "loaded"> {
+		const params = { sessionId, cwd, mcpServers: this.#mcpServers(opts), ...this.#meta(opts) };
 		if (this.#canResume) {
 			await this.request("session/resume", params, SESSION_OP_TIMEOUT_MS);
 			return "resumed";
 		}
-		this.#suppressUpdates = true;
+		this.#loadingSessions.add(sessionId);
 		try {
 			await this.request("session/load", params, SESSION_OP_TIMEOUT_MS);
 			return "loaded";
 		} finally {
-			this.#suppressUpdates = false;
+			this.#loadingSessions.delete(sessionId);
 		}
+	}
+
+	async closeSession(sessionId: string): Promise<void> {
+		if (!this.alive) return;
+		await this.request("session/close", { sessionId }, SESSION_OP_TIMEOUT_MS);
 	}
 
 	async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
@@ -301,7 +328,9 @@ export class AcpConnection {
 
 	#onServerRequest(method: string, params: unknown): Promise<unknown> {
 		if (method === "session/request_permission") {
-			return Promise.resolve(this.#answerPermission(record(params)));
+			const p = record(params);
+			if (this.#opts.onPermissionRequest) return this.#handlePermissionRequest(p);
+			return Promise.resolve(this.#answerPermission(p));
 		}
 		// fs/* and terminal/* are declined: our client capabilities are off and
 		// agy executes its own tools.
@@ -311,6 +340,39 @@ export class AcpConnection {
 
 	/** "auto" selects the first allow option (any option as a last resort);
 	 *  "deny" selects the first reject option, or cancels when none exists. */
+	async #handlePermissionRequest(params: Record<string, unknown>): Promise<PermissionResponse> {
+		const sessionId = typeof params.sessionId === "string" && params.sessionId.length > 0 ? params.sessionId : null;
+		const rawOptions = Array.isArray(params.options) ? params.options : [];
+		const options = rawOptions.flatMap((value) => {
+			const item = record(value);
+			return typeof item.optionId === "string"
+				? [{ optionId: item.optionId, ...(typeof item.kind === "string" ? { kind: item.kind } : {}) }]
+				: [];
+		});
+		let toolCall: AcpPermissionRequest["toolCall"];
+		if (typeof params.toolCall === "object" && params.toolCall !== null && !Array.isArray(params.toolCall)) {
+			const tc = params.toolCall as Record<string, unknown>;
+			const rawInput = typeof tc.rawInput === "object" && tc.rawInput !== null && !Array.isArray(tc.rawInput)
+				? (tc.rawInput as Record<string, unknown>)
+				: undefined;
+			toolCall = {
+				...(typeof tc.toolCallId === "string" ? { toolCallId: tc.toolCallId } : {}),
+				...(typeof tc.name === "string" ? { name: tc.name } : {}),
+				...(rawInput !== undefined ? { rawInput } : {}),
+			};
+		}
+		const req: AcpPermissionRequest = { sessionId, ...(toolCall !== undefined ? { toolCall } : {}), options };
+		try {
+			return await this.#opts.onPermissionRequest!(req);
+		} catch (err) {
+			this.#opts.log("permission-request-failed", {
+				sessionId,
+				message: err instanceof Error ? err.message : String(err),
+			});
+			return { outcome: { outcome: "cancelled" } };
+		}
+	}
+
 	#answerPermission(params: Record<string, unknown>): PermissionResponse {
 		const options = (Array.isArray(params.options) ? params.options : []).map(record);
 		const policy = this.#opts.permissions?.() ?? "deny";
@@ -325,10 +387,16 @@ export class AcpConnection {
 
 	#onNotification(method: string, params: unknown): void {
 		if (method === "session/update") {
-			if (this.#suppressUpdates) return; // load replay: history, not live text
 			const p = record(params);
-			// No sessionId: the driver attributes it to the running turn.
-			const sessionId = typeof p.sessionId === "string" ? p.sessionId : null;
+			const sessionId = typeof p.sessionId === "string" && p.sessionId.length > 0 ? p.sessionId : null;
+			if (sessionId !== null && this.#loadingSessions.has(sessionId)) return; // load replay: history, not live text
+			if (sessionId === null && (this.#opts.requireSessionId || this.#loadingSessions.size > 0)) {
+				this.#opts.log("update-missing-session-id", {
+					requireSessionId: Boolean(this.#opts.requireSessionId),
+					loadingSessions: this.#loadingSessions.size,
+				});
+				return;
+			}
 			this.#opts.onUpdate(sessionId, p.update);
 			return;
 		}
@@ -345,7 +413,10 @@ export class AcpConnection {
 		}
 	}
 
-	#mcpServers(): AcpMcpServer[] {
+	#mcpServers(opts?: AcpSessionRequestOptions): AcpMcpServer[] {
+		if (opts && "mcpServers" in opts && opts.mcpServers !== undefined) {
+			return opts.mcpServers;
+		}
 		try {
 			return this.#opts.mcpServers?.() ?? [];
 		} catch (err) {
@@ -358,12 +429,16 @@ export class AcpConnection {
 	 *  (under realagy's agent profile agy ignores this and the profile marks
 	 *  the tools eager instead), and append the tool policy to agy's system
 	 *  prompt (honored by session/new, session/resume, and session/load). */
-	#meta(): Record<string, unknown> {
+	#meta(opts?: AcpSessionRequestOptions): Record<string, unknown> {
 		let append: string | undefined;
-		try {
-			append = this.#opts.systemPrompt?.(this.#opts.agent);
-		} catch (err) {
-			this.#opts.log("system-prompt-failed", { message: err instanceof Error ? err.message : String(err) });
+		if (opts && "systemPromptAppend" in opts) {
+			append = opts.systemPromptAppend;
+		} else {
+			try {
+				append = this.#opts.systemPrompt?.(this.#opts.agent);
+			} catch (err) {
+				this.#opts.log("system-prompt-failed", { message: err instanceof Error ? err.message : String(err) });
+			}
 		}
 		return {
 			_meta: {
@@ -377,15 +452,31 @@ export class AcpConnection {
 
 	#write(frame: string): void {
 		const stdin = this.#child?.stdin;
-		if (!stdin || !stdin.writable || this.#exited) {
-			this.abortAll("connection closed");
+		if (!this.alive || !stdin?.writable) {
+			if (this.alive) this.#failTransport("stdin closed");
+			else this.abortAll("connection closed");
 			return;
 		}
 		try {
 			stdin.write(`${frame}\n`);
 		} catch (err) {
-			this.#opts.log("write-failed", { message: err instanceof Error ? err.message : String(err) });
-			this.abortAll("connection closed");
+			const message = err instanceof Error ? err.message : String(err);
+			this.#opts.log("write-failed", { message: redactText(message) });
+			this.#failTransport(`stdin closed: ${message}`);
+		}
+	}
+
+	// Unblock RPC callers now, but keep stop() waiting for the OS exit event.
+	#failTransport(reason: string, force = false): void {
+		if (this.#processExited) return;
+		this.#transportFailed = true;
+		this.#transportFailureReason ??= reason;
+		this.abortAll(reason);
+		if (force) {
+			this.#killed = true;
+			this.#signalGroup("SIGKILL");
+		} else {
+			this.kill();
 		}
 	}
 
@@ -401,13 +492,13 @@ export class AcpConnection {
 		this.#killed = true;
 		this.abortAll("connection killed");
 		const child = this.#child;
-		if (!child || this.#exited) return;
+		if (!child || this.#processExited) return;
 		this.#opts.log("kill", { pid: child.pid ?? "?" });
 		this.#signalGroup("SIGTERM");
 		if (process.platform === "win32") return;
 		// unref: the escalation must never keep pi's event loop alive.
 		setTimeout(() => {
-			if (!this.#exited) this.#signalGroup("SIGKILL");
+			if (!this.#processExited) this.#signalGroup("SIGKILL");
 		}, KILL_GRACE_MS).unref?.();
 	}
 	/** Stop the process and wait until its exit/close handlers have run. */
@@ -427,9 +518,10 @@ export class AcpConnection {
 	}
 
 	#finish(reason: string, code: number | null, signal: string | null): void {
-		if (this.#exited) return;
+		if (this.#processExited) return;
+		this.#processExited = true;
 		this.#resolveExit();
-		this.#exited = true;
+		reason = this.#transportFailureReason ?? reason;
 		const detail = lastLine(this.#stderrTail);
 		const full = redactText(detail ? `${reason}: ${detail}` : reason);
 		this.abortAll(`Antigravity CLI exited (${full})`);
@@ -483,7 +575,7 @@ export function translateError(method: string, err: unknown): Error {
 	if (err instanceof JsonRpcResponseError) {
 		if (err.code === -32000) {
 			const detail = record(err.data).message;
-			const detailText = typeof detail === "string" ? detail : err.message;
+			const detailText = redactText(typeof detail === "string" ? detail : err.message);
 			return new AcpAuthError(`Antigravity sign-in required (${method}: ${detailText}). Sign in with \`agy\` in a terminal, then run /realagy setup.`);
 		}
 		// Typed protocol errors survive: callers may branch on .code.

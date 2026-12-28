@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { inspectExecutable, signMacOSBinary } from "./binary-image.js";
+import { inspectExecutable, inspectExecutableHeader, signMacOSBinary } from "./binary-image.js";
 import { patchAgyContextUnlock } from "./context-unlock.js";
 import { patchAgyCustomizationBudget } from "./customization-budget-patch.js";
 import { patchAgyMcpOutput } from "./output-patch.js";
@@ -22,19 +22,48 @@ export interface DeriveAgyOptions {
 	fullMcpOutput: boolean;
 	/** Apply the context-window and USER_INPUT unlock patch. Default false. */
 	contextUnlock?: boolean;
+	/** Override a single private cache slot. Production callers share the parent directory, not the slot. */
 	cacheDir?: string;
 	log?: (msg: string, data?: unknown) => void;
 }
 
-const sha256 = (data: Buffer): string => crypto.createHash("sha256").update(data).digest("hex");
+const HEADER_READ_BYTES = 64 * 1024;
+const FILE_HASH_CHUNK_BYTES = 1024 * 1024;
+
+async function readSourceHeader(sourcePath: string): Promise<{ header: Buffer; fileSize: number }> {
+	const handle = await fs.promises.open(sourcePath, "r");
+	try {
+		const { size: fileSize } = await handle.stat();
+		const toRead = Math.min(fileSize, HEADER_READ_BYTES);
+		const header = Buffer.allocUnsafe(toRead);
+		let offset = 0;
+		while (offset < toRead) {
+			const { bytesRead } = await handle.read(header, offset, toRead - offset, offset);
+			if (bytesRead === 0) break;
+			offset += bytesRead;
+		}
+		return { header: header.subarray(0, offset), fileSize };
+	} finally {
+		await handle.close();
+	}
+}
 
 async function fileSha256(file: string): Promise<string | undefined> {
+	let handle: fs.promises.FileHandle | undefined;
 	try {
+		handle = await fs.promises.open(file, "r");
 		const hash = crypto.createHash("sha256");
-		for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+		const buf = Buffer.allocUnsafe(FILE_HASH_CHUNK_BYTES);
+		for (;;) {
+			const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+			if (bytesRead === 0) break;
+			hash.update(buf.subarray(0, bytesRead));
+		}
 		return hash.digest("hex");
 	} catch {
 		return undefined;
+	} finally {
+		await handle?.close().catch(() => undefined);
 	}
 }
 
@@ -47,8 +76,9 @@ async function validCache(output: string): Promise<boolean> {
 	}
 }
 
-/** Remove every other derivative (older agy versions, other patch sets); a
- *  running executable that cannot be removed (Windows) is left for later. */
+const DERIVATIVE_FILE = /^agy-[a-f0-9]{64}-v\d+-(?:customization-budget|context-unlock|full-mcp-output)(?:\+(?:context-unlock|full-mcp-output))*(?:\.exe)?(?:\.sha256)?$/;
+
+/** Only prune artifacts from this slot. Other installations may be about to spawn. */
 async function pruneOthers(cacheDir: string, keep: string, log?: DeriveAgyOptions["log"]): Promise<void> {
 	const keepName = path.basename(keep);
 	let names: string[];
@@ -59,7 +89,7 @@ async function pruneOthers(cacheDir: string, keep: string, log?: DeriveAgyOption
 	}
 	const removed: string[] = [];
 	for (const name of names) {
-		if (!name.startsWith("agy-") || name.endsWith(".tmp") || name === keepName || name === `${keepName}.sha256`) continue;
+		if (name === keepName || name === `${keepName}.sha256` || !DERIVATIVE_FILE.test(name)) continue;
 		try {
 			await fs.promises.unlink(path.join(cacheDir, name));
 			removed.push(name);
@@ -93,12 +123,18 @@ async function write(output: string, data: Buffer, macho: boolean): Promise<stri
 
 async function derive(sourcePath: string, options: DeriveAgyOptions, cacheDir: string): Promise<string> {
 	const { fullMcpOutput, contextUnlock = false, log } = options;
-	const source = await fs.promises.readFile(sourcePath);
-	const sourceHash = sha256(source);
-	const image = inspectExecutable(source);
+	const { header, fileSize } = await readSourceHeader(sourcePath);
+	const headerInfo = inspectExecutableHeader(header, fileSize);
+	const sourceHash = await fileSha256(sourcePath);
+	if (!sourceHash) throw new Error(`Cannot hash source agy executable: ${sourcePath}`);
 	const patches = ["customization-budget", ...(contextUnlock ? [CONTEXT_PATCH] : []), ...(fullMcpOutput ? [OUTPUT_PATCH] : [])];
-	const output = path.join(cacheDir, `agy-${sourceHash}-${AGY_PATCH_REVISION}-${patches.join("+")}${image.format === "pe" ? ".exe" : ""}`);
+	const output = path.join(cacheDir, `agy-${sourceHash}-${AGY_PATCH_REVISION}-${patches.join("+")}${headerInfo.format === "pe" ? ".exe" : ""}`);
 	if (!(await validCache(output))) {
+		const source = await fs.promises.readFile(sourcePath);
+		if (crypto.createHash("sha256").update(source).digest("hex") !== sourceHash) {
+			throw new Error("Source agy changed during preparation. Wait for the installation to finish and retry.");
+		}
+		const image = inspectExecutable(source);
 		// Any patch that does not apply aborts derivation; nothing is written.
 		const budget = patchAgyCustomizationBudget(source);
 		let data: Buffer = budget.data;
@@ -127,8 +163,9 @@ const inFlight = new Map<string, Promise<string>>();
  *  when agy's bytes or the requested patches changed. */
 export function deriveAgy(sourcePath: string, options: DeriveAgyOptions): Promise<string> {
 	const source = path.resolve(sourcePath);
-	const cacheDir = options.cacheDir ?? CACHE_DIR;
-	const key = `${source}\0${cacheDir}\0${options.fullMcpOutput}\0${options.contextUnlock === true}`;
+	const selection = `${source}\0${options.fullMcpOutput}\0${options.contextUnlock === true}`;
+	const cacheDir = options.cacheDir ?? path.join(CACHE_DIR, crypto.createHash("sha256").update(selection).digest("hex"));
+	const key = `${selection}\0${cacheDir}`;
 	let pending = inFlight.get(key);
 	if (!pending) {
 		pending = derive(source, options, cacheDir).finally(() => {

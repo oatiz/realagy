@@ -14,6 +14,12 @@ export function isAgyEffort(value: unknown): value is AgyEffort {
 	return (AGY_EFFORT_ORDER as readonly unknown[]).includes(value);
 }
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._]*-[A-Za-z0-9._-]*$/;
+const HIDDEN_MODEL_RE = /^gemini-pro-orchestrator/i;
+
+/** Models intentionally hidden from pi's Antigravity catalog (DEC-1). */
+export function isHiddenAgyModel(modelId: string): boolean {
+	return HIDDEN_MODEL_RE.test(modelId.trim());
+}
 // Base-slug + effort is verified for these families. GPT-OSS currently offers
 // only medium, so pi exposes a one-stop thinking toggle rather than hiding it.
 const EFFORT_CAPABLE = [/^gemini-/, /^claude-/, /^gpt-oss-/];
@@ -75,6 +81,7 @@ export function entriesFromRaw(raw: string): AgyModelEntry[] {
 	for (const line of raw.split("\n")) {
 		const full = line.trim().split(/\s+/)[0] ?? "";
 		if (!MODEL_ID_RE.test(full)) continue;
+		if (isHiddenAgyModel(full)) continue;
 		const match = TIER_RE.exec(full);
 		const base = match?.[1] ?? full;
 		const tier = match?.[2] as AgyEffort | undefined;
@@ -98,9 +105,10 @@ export function entriesFromRaw(raw: string): AgyModelEntry[] {
 /** Convert ACP's availableModels directly, preserving any upstream token limits
  * captured from the Cloud Code model catalog. */
 export function entriesFromAcpModels(models: readonly AcpModelInfo[]): AgyModelEntry[] {
-	const entries = entriesFromRaw(models.map((m) => m.modelId).join("\n"));
+	const visible = models.filter((m) => !isHiddenAgyModel(m.modelId));
+	const entries = entriesFromRaw(visible.map((m) => m.modelId).join("\n"));
 	return entries.map((entry) => {
-		const variants = models.filter((m) =>
+		const variants = visible.filter((m) =>
 			entry.efforts
 				? TIER_RE.exec(m.modelId)?.[1] === entry.full || m.modelId === entry.full
 				: m.modelId === entry.full,

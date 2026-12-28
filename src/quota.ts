@@ -158,6 +158,8 @@ export async function fetchAcpQuota(
 }
 
 export interface FetchUsageOptions {
+	/** Managed workers may only query the parent's live endpoint. Defaults to true. */
+	allowCliFallback?: boolean;
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	/** PID of the live `agy acp` process, used to find its local HTTP port. */
@@ -186,6 +188,9 @@ export async function fetchCliUsage(
 			if (signal?.aborted) throw error;
 			if (opts.pid !== undefined && cachedAcpPort?.pid === opts.pid) cachedAcpPort = undefined;
 		}
+	}
+	if (opts.allowCliFallback === false) {
+		throw new Error("Live Antigravity quota endpoint unavailable (CLI fallback disabled for managed workers)");
 	}
 	return new Promise((resolve, reject) => {
 		let settled = false;

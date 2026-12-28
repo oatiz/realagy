@@ -246,3 +246,93 @@ test("a checkpoint resumed by another live process is protected after both proce
 	assert.equal(collector.sweep(), 0, "another Pi session may still persist the checkpoint");
 	assert.ok(fs.existsSync(path.join(f.dir, sid + ".db")));
 });
+
+test("C-8: independent workers sharing one agy server_pid keep shared=0, stay protected while agy lives, and reclaim after agy exits", () => {
+	const f = fixture();
+	const agyPid = 9000;
+	const worker1Pid = 201;
+	const worker2Pid = 202;
+	const sid1 = id(81);
+	const sid2 = id(82);
+	f.create(sid1);
+	f.create(sid2);
+	f.alive.add(agyPid);
+	f.alive.add(worker1Pid);
+	f.alive.add(worker2Pid);
+
+	const worker1 = f.store(worker1Pid);
+	const worker2 = f.store(worker2Pid);
+	const collector = f.store(300);
+
+	// Each Worker owns its own SessionRetention instance and records created/acquire/retire
+	// locally with the shared agy PID -> neither session is falsely marked shared = 1.
+	worker1.created(sid1, agyPid);
+	assert.equal(worker1.acquire(sid1, agyPid), true);
+	worker1.retire(sid1);
+
+	worker2.created(sid2, agyPid);
+	assert.equal(worker2.acquire(sid2, agyPid), true);
+	worker2.retire(sid2);
+
+	// Worker 1 exits while shared agy (server_pid) is still alive:
+	// INV_NoDeleteWhileAgyOpen protects Worker 1's retired DB even past 7 days.
+	f.alive.delete(worker1Pid);
+	f.advance(SESSION_RETENTION_MS + 1);
+	assert.equal(collector.sweep(), 0, "shared agy server_pid protects exited worker's retired DB");
+	assert.ok(fs.existsSync(path.join(f.dir, sid1 + ".db")));
+	assert.ok(fs.existsSync(path.join(f.dir, sid2 + ".db")));
+
+	// Once shared agy exits after 7 days, Prop_C8_EventuallyReclaimed reclaims Worker 1's DB
+	// while keeping Worker 2's DB alive until Worker 2 also exits.
+	f.alive.delete(agyPid);
+	assert.equal(collector.sweep(), 1, "retired DB from exited worker is reclaimed once shared agy exits");
+	for (const suffix of [".db", ".db-wal", ".db-shm"]) {
+		assert.equal(fs.existsSync(path.join(f.dir, sid1 + suffix)), false);
+	}
+	assert.equal(fs.readFileSync(path.join(f.brain, sid1, "important.log"), "utf8"), "keep");
+	assert.ok(fs.existsSync(path.join(f.dir, sid2 + ".db")), "live worker 2 lease still protects its DB");
+
+	// Worker 2 exits -> its retired DB is reclaimed too (proving shared stayed 0 for both).
+	f.alive.delete(worker2Pid);
+	assert.equal(collector.sweep(), 1);
+	for (const suffix of [".db", ".db-wal", ".db-shm"]) {
+		assert.equal(fs.existsSync(path.join(f.dir, sid2 + suffix)), false);
+	}
+});
+
+test("C-8: worker reusing its own session across turns on a shared agy does not mark shared=1, whereas cross-owner creation would", () => {
+	const f = fixture();
+	const agyPid = 9001;
+	const brokerPid = 100;
+	const workerPid = 203;
+	const localSid = id(83);
+	const crossOwnerSid = id(84);
+	f.create(localSid);
+	f.create(crossOwnerSid);
+	f.alive.add(agyPid);
+	f.alive.add(brokerPid);
+	f.alive.add(workerPid);
+
+	const broker = f.store(brokerPid);
+	const worker = f.store(workerPid);
+	const collector = f.store(301);
+
+	// Local ownership: worker creates, re-acquires on resume, and retires.
+	worker.created(localSid, agyPid);
+	assert.equal(worker.acquire(localSid, agyPid), true);
+	worker.retire(localSid);
+
+	// Anti-pattern contrast: if broker created on worker's behalf, worker.acquire marks shared=1.
+	broker.created(crossOwnerSid, agyPid);
+	assert.equal(worker.acquire(crossOwnerSid, agyPid), true);
+	worker.retire(crossOwnerSid);
+
+	f.alive.delete(brokerPid);
+	f.alive.delete(workerPid);
+	f.alive.delete(agyPid);
+	f.advance(SESSION_RETENTION_MS + 1);
+
+	assert.equal(collector.sweep(), 1, "only locally-owned session is reclaimable");
+	assert.equal(fs.existsSync(path.join(f.dir, localSid + ".db")), false);
+	assert.equal(fs.existsSync(path.join(f.dir, crossOwnerSid + ".db")), true);
+});

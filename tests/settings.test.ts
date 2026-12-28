@@ -352,3 +352,33 @@ test("toolCatalog and instructions are file-only keys: validated, summarized, an
 		fs.rmSync(directory, { recursive: true, force: true });
 	}
 });
+
+test("idleShutdownMin is a file-only key: accepts 0 and positive minutes, drops invalid values, and survives menu saves", async () => {
+	assert.equal(normalizeRealagyConfig({}).idleShutdownMin, undefined);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: 0 }).idleShutdownMin, 0);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: 15 }).idleShutdownMin, 15);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: "30" }).idleShutdownMin, 30);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: -1 }).idleShutdownMin, undefined);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: 1.5 }).idleShutdownMin, undefined);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: Number.NaN }).idleShutdownMin, undefined);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: Number.POSITIVE_INFINITY }).idleShutdownMin, undefined);
+	assert.equal(normalizeRealagyConfig({ idleShutdownMin: "abc" }).idleShutdownMin, undefined);
+	assert.match(formatConfigSummary(DEFAULT_REALAGY_CONFIG, "/x"), /Idle shutdown: disabled \(default\)$/m);
+	assert.match(formatConfigSummary({ ...DEFAULT_REALAGY_CONFIG, idleShutdownMin: 0 }, "/x"), /Idle shutdown: disabled$/m);
+	assert.match(formatConfigSummary({ ...DEFAULT_REALAGY_CONFIG, idleShutdownMin: 20 }, "/x"), /Idle shutdown: 20 min$/m);
+
+	const custom: RealagyConfig = { ...DEFAULT_REALAGY_CONFIG, idleShutdownMin: 20 };
+	const edited = await editRealagyConfigMenu(menuUi([0, 7], []), custom, []);
+	assert.equal(edited?.noAutoCompaction, false);
+	assert.equal(edited?.idleShutdownMin, 20);
+
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "realagy-idle-shutdown-"));
+	try {
+		const file = realagyConfigPath(directory);
+		const saved = saveRealagyConfig(custom, file);
+		assert.deepEqual(loadRealagyConfig(file), saved);
+		assert.equal(saved.idleShutdownMin, 20);
+	} finally {
+		fs.rmSync(directory, { recursive: true, force: true });
+	}
+});

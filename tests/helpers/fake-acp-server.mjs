@@ -110,6 +110,10 @@ rl.on("line", async (line) => {
 		const text = params.prompt.map((block) => block.text ?? block.resource?.text ?? "").join("\n");
 		const sid = params.sessionId;
 		if (dbDir) await writeUserInput(sid);
+		if (text.includes("[prompt-failure]")) {
+			fail(id, -32603, "failed after recording prompt");
+			return;
+		}
 		// Like agy: leftovers of finished background work first, then the
 		// prompt echo, then the live turn.
 		const pending = leftovers.get(sid);
@@ -167,7 +171,7 @@ rl.on("line", async (line) => {
 		update("other-session", { sessionUpdate: "usage_update", used: 999, size: 1000 });
 		update(params.sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "think" } });
 		update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
-		result(id, { stopReason: "end_turn" });
+		result(id, { stopReason: text.includes("[max-tokens]") ? "max_tokens" : "end_turn" });
 		return;
 	}
 	if (method === "session/cancel") {

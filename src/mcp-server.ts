@@ -16,9 +16,14 @@ export interface BridgeResult {
 	isError?: boolean;
 }
 
+export interface McpToolCallMeta {
+	conversationId?: string;
+	rootConversationId?: string;
+}
+
 export interface McpBridgeDeps {
 	listTools(): Array<{ name: string; description: string; inputSchema: object }>;
-	onToolCall(callId: string, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<BridgeResult>;
+	onToolCall(callId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, meta?: McpToolCallMeta): Promise<BridgeResult>;
 }
 
 export interface McpServerHandle {
@@ -38,6 +43,17 @@ function clampProtocolVersion(req: http.IncomingMessage): void {
 	for (let i = 0; i < req.rawHeaders.length - 1; i += 2) {
 		if (req.rawHeaders[i].toLowerCase() === "mcp-protocol-version") req.rawHeaders[i + 1] = LATEST_PROTOCOL_VERSION;
 	}
+}
+
+function extractToolCallMeta(rawMeta: unknown): McpToolCallMeta {
+	if (!rawMeta || typeof rawMeta !== "object" || Array.isArray(rawMeta)) return {};
+	const record = rawMeta as Record<string, unknown>;
+	const conversationId = record["antigravity.google/conversation_id"];
+	const rootConversationId = record["antigravity.google/root_conversation_id"];
+	const meta: McpToolCallMeta = {};
+	if (typeof conversationId === "string" && conversationId.length > 0) meta.conversationId = conversationId;
+	if (typeof rootConversationId === "string" && rootConversationId.length > 0) meta.rootConversationId = rootConversationId;
+	return meta;
 }
 
 export async function startMcpServer(deps: McpBridgeDeps): Promise<McpStartResult> {
@@ -86,9 +102,16 @@ export async function startMcpServer(deps: McpBridgeDeps): Promise<McpStartResul
 			server.setRequestHandler(CallToolRequestSchema, async (request) => {
 				const name = request.params.name;
 				const args = request.params.arguments;
+				const meta = extractToolCallMeta(request.params._meta);
 				const callId = crypto.randomUUID();
 				try {
-					const result = await deps.onToolCall(callId, name, (args && typeof args === "object" ? args : {}) as Record<string, unknown>, abort.signal);
+					const result = await deps.onToolCall(
+						callId,
+						name,
+						(args && typeof args === "object" ? args : {}) as Record<string, unknown>,
+						abort.signal,
+						meta,
+					);
 					return { content: result.content, isError: result.isError ?? false };
 				} catch (error) {
 					return { content: [{ type: "text" as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }], isError: true };

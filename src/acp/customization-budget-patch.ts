@@ -1,10 +1,13 @@
 // agy 1.5.9 budgets MCP declarations alongside other non-rule customizations.
 // A large eager Pi catalog can therefore silently lose tools. Raise that budget
 // in the private derivative only; the separate rules budget is untouched.
+import { createHash } from "node:crypto";
 import { inspectExecutable, type BinaryArch } from "./binary-image.js";
 import { buildGoFunctions, findGoText } from "./go-symbols.js";
 
 const FUNCTION = "customizations.(*Manager).computeTruncatedCustomizations";
+const APPLY_TRUNCATION = "customizations.(*Manager).applyTruncation";
+const MAC_ARM64_164 = "13582618a5470511c1fdecfb77f725757076785defb807e6803a06413e43f926";
 export const CUSTOMIZATION_BUDGET = 200_000;
 const bytes = (hex: string): Buffer => Buffer.from(hex, "hex");
 // These include the following rules-budget selector's entry, so an accidental
@@ -40,11 +43,26 @@ export function patchCustomizationBudgetBody(body: Buffer, arch: BinaryArch): { 
 export function patchAgyCustomizationBudget(source: Buffer): { data: Buffer; offset: number } {
 	const text = findGoText(source);
 	const image = inspectExecutable(source);
-	const fn = buildGoFunctions(source).get(FUNCTION);
+	const functions = buildGoFunctions(source);
+	const legacy = functions.get(FUNCTION);
+	const current = functions.get(APPLY_TRUNCATION);
+	if (current && (legacy || image.format !== "macho" || image.arch !== "arm64")) {
+		throw new Error("Cannot derive customization-budget agy: unverified applyTruncation layout; no bytes were written.");
+	}
+	const fn = legacy ?? current;
 	if (!fn) throw new Error(`Cannot derive customization-budget agy: missing ${FUNCTION}; no bytes were written.`);
 	const start = text.textOff + fn.entryOff;
-	if (fn.size <= 0 || start < 0 || start + fn.size > source.length) throw new Error("Cannot derive customization-budget agy: invalid function range; no bytes were written.");
+	if (fn.size <= 0 || !image.executable.some(({ offset, size }) => offset <= start && start + fn.size <= offset + size)) {
+		throw new Error("Cannot derive customization-budget agy: invalid function range; no bytes were written.");
+	}
 	const patch = patchCustomizationBudgetBody(source.subarray(start, start + fn.size), image.arch);
+	if (current) {
+		// Budget is always first. Bind the new layout to the verified release,
+		// normalizing only the exact selector accepted above for repeat application.
+		const at = start + patch.offset;
+		const hash = createHash("sha256").update(source.subarray(0, at)).update(ARM64).update(source.subarray(at + ARM64.length)).digest("hex");
+		if (hash !== MAC_ARM64_164) throw new Error("Cannot derive customization-budget agy: unverified applyTruncation build; no bytes were written.");
+	}
 	const data = Buffer.from(source);
 	patch.data.copy(data, start);
 	return { data, offset: start + patch.offset };

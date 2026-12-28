@@ -36,4 +36,24 @@ describe("model catalog cache", () => {
 		fs.writeFileSync(path.dirname(file), "not a directory");
 		expect(() => saveModelCache(models, file)).not.toThrow();
 	});
+	it("filters hidden orchestrator models from legacy caches and saveModelCache", () => {
+		const file = cacheFile();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const hidden = [
+			{ full: "gemini-pro-orchestrator", id: "gemini-pro-orchestrator", name: "Gemini Pro Orchestrator" },
+			{ full: "gemini-pro-orchestrator-argon", id: "gemini-pro-orchestrator-argon", name: "Gemini Pro Orchestrator Argon" },
+		];
+		fs.writeFileSync(file, JSON.stringify({ version: 1, models: [...hidden, ...models] }));
+		expect(loadModelCache(file)).toEqual(models);
+
+		fs.writeFileSync(file, JSON.stringify({ version: 1, models: hidden }));
+		expect(loadModelCache(file)).toBeUndefined();
+
+		saveModelCache([...hidden, ...models], file);
+		expect(loadModelCache(file)).toEqual(models);
+		expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ version: 1, models });
+
+		saveModelCache(hidden, file);
+		expect(loadModelCache(file)).toEqual(models);
+	});
 });

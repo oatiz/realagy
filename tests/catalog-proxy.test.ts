@@ -24,6 +24,26 @@ function fixture() {
 	};
 }
 
+const unchangedModels = {
+	malformed: {
+		maxTokens: 932_781,
+		maxOutputTokens: 41_789,
+		modelExperiments: { experiments: { CASCADE_USE_EXPERIMENT_CHECKPOINTER: { stringValue: "not json" } } },
+	},
+	alreadyDisabled: {
+		max_tokens: 720_000,
+		modelExperiments: {
+			experiments: { CASCADE_USE_EXPERIMENT_CHECKPOINTER: { enabled: false, max_token_limit: "2147483647" } },
+		},
+	},
+};
+
+test("catalog rewrite leaves model windows intact when no configuration changed", () => {
+	const payload = { models: structuredClone(unchangedModels) };
+	assert.equal(rewriteModelCatalog(payload), 0);
+	assert.deepEqual(payload.models, unchangedModels);
+});
+
 test("catalog rewrite disables checkpointing and defeats both local clamps", () => {
 	const payload = fixture();
 	assert.deepEqual(extractCatalogModelLimits(payload).get("gpt-oss-120b-medium"), {
@@ -73,7 +93,7 @@ test("catalog rewrite handles suffixed, response-wrapped, and malformed values",
 test("loopback proxy rewrites gzip catalogs and streams other RPCs unchanged", async () => {
 	let authorization: string | undefined;
 	let requestBody = "";
-	const catalog = Buffer.from(JSON.stringify(fixture()));
+	const catalog = Buffer.from(JSON.stringify({ models: { ...fixture().models, ...unchangedModels } }));
 	const upstream = http.createServer((req, res) => {
 		authorization = req.headers.authorization;
 		req.setEncoding("utf8");
@@ -106,6 +126,8 @@ test("loopback proxy rewrites gzip catalogs and streams other RPCs unchanged", a
 		assert.equal(response.status, 200);
 		const payload = await response.json();
 		assert.equal(payload.models["gpt-oss-120b-medium"].maxTokens, 1_000_000_000);
+		for (const [id, model] of Object.entries(unchangedModels)) assert.deepEqual(payload.models[id], model);
+		assert.deepEqual(proxy.modelLimits("malformed"), { contextWindow: 932_781, maxTokens: 41_789 });
 		assert.deepEqual(proxy.modelLimits("gpt-oss-120b-medium"), {
 			contextWindow: 131_072,
 			maxTokens: 32_768,

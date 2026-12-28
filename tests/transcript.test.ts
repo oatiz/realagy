@@ -245,6 +245,50 @@ test("splitUtf8 keeps pieces under the cap, prefers line ends, and never splits 
 	assert.ok(Buffer.byteLength(wide[0], "utf8") >= 90);
 });
 
+test("an unlocked mixed delta delivers a large current user message without a priming turn", () => {
+	const turn1 = [system(), user("original")];
+	const warm = warmAfterTurn(ctx(turn1), assistant("reply"), "s1", "/w");
+	const prefix = [...turn1, assistant("reply"), user("review"), assistant("different provider")];
+	const previous = "<user>\nreview\n</user>\n\n<assistant>\ndifferent provider\n</assistant>";
+	const live = "🧭".repeat(48_000) + "!";
+	const lens = "[pi-lens automated check — not a user request] temporary";
+	for (const tail of [[live], [live, lens]]) {
+		const plan = planTurn(ctx([...prefix, ...tail.map(user)]), "/w", warm, UNLOCKED_REPLAY_BUDGET_BYTES);
+		assert.equal(plan.kind, "warm");
+		assert.equal(plan.input.parts?.length ?? 0, 0);
+		assert.equal(plan.input.prompt, tail.join("\n\n"));
+		assert.equal(plan.input.contextBlock?.text, `${DELTA_PROMPT}\n\n${previous}`);
+		assert.equal(plan.input.contextBlock.uri, "pi://transcript-delta");
+		assert.deepEqual(plan.input.images, []);
+	}
+	const locked = planTurn(ctx([...prefix, user(live)]), "/w", warm, LOCKED_REPLAY_BUDGET_BYTES);
+	assert.equal(locked.input.parts?.length, 1);
+	assert.equal(locked.input.parts[0]!.contextBlock.text + locked.input.contextBlock!.text, `${previous}\n\n<user>\n${live}\n</user>`);
+});
+
+test("mixed deltas keep short messages, images and oversized context resources on their established paths", () => {
+	const begin = [system(), user("hello")];
+	const warm = warmAfterTurn(ctx(begin), assistant("hi"), "s1", "/w");
+	const history = [...begin, assistant("hi"), user("question"), assistant("other reply")];
+	const affixes = "<user>\nquestion\n</user>\n\n<assistant>\nother reply\n</assistant>\n\n<user>\n\n</user>";
+	for (const offset of [-1, 0, 1]) {
+		const text = "q".repeat(MAX_TRANSCRIPT_BYTES - Buffer.byteLength(affixes) + offset - 4) + "🧭";
+		const { input } = planTurn(ctx([...history, user(text)]), "/w", warm, UNLOCKED_REPLAY_BUDGET_BYTES);
+		assert.equal(input.parts?.length ?? 0, 0);
+		assert.equal(input.prompt === DELTA_PROMPT, offset <= 0);
+		assert.ok(Buffer.byteLength(input.contextBlock!.text) <= MAX_TRANSCRIPT_BYTES);
+		assert.equal(input.prompt === text, offset > 0);
+	}
+	const content = "q".repeat(MAX_TRANSCRIPT_BYTES + 1);
+	const picture: Message = { role: "user", content: [{ type: "text", text: content }, { type: "image", mimeType: "image/png", data: "AQID" }], timestamp: 2 };
+	const withImage = planTurn(ctx([...history, picture]), "/w", warm, UNLOCKED_REPLAY_BUDGET_BYTES);
+	assert.equal(withImage.input.parts?.length, 1);
+	assert.deepEqual(withImage.input.images, [{ mimeType: "image/png", data: "AQID" }]);
+	const wide = planTurn(ctx([...history, assistant(content), user("tail")]), "/w", warm, UNLOCKED_REPLAY_BUDGET_BYTES);
+	assert.equal(wide.input.parts?.length, 1);
+	assert.match(wide.input.contextBlock!.text, /<user>\ntail\n<\/user>$/);
+});
+
 test("fresh and delta transcripts retain every message across bounded UTF-8 parts", () => {
 	const turn1 = [system(), user("hello")];
 	const warm = warmAfterTurn(ctx(turn1), assistant("hi"), "s1", "/w");
@@ -314,6 +358,21 @@ test("fresh replay uses a fixed continuation when history ends in tool results",
 	assert.equal(plan.kind, "fresh");
 	assert.ok(plan.input.prompt.endsWith(EMPTY_INPUT_CONTINUATION));
 	assert.match(plan.input.prompt, /<pi_history>[\s\S]*<pi-tool-result name="bash" id="c1" error=false>/);
+});
+
+test("removing appended pi-lens guidance preserves warm reuse without hiding real edits", () => {
+	const note = "[pi-lens automated context — not a user request]\nCheck diagnostics.";
+	const reply = assistant("ready");
+	const prompt = { type: "text" as const, text: "review" };
+	const appended: Message = { role: "user", timestamp: 1, content: [prompt, { type: "text", text: note }] };
+	for (const injected of [appended, user(`review\n\n${note}`)]) {
+		const initial = ctx([system(), injected]);
+		assert.ok(planTurn(initial, "/w", undefined).input.prompt.includes(note));
+		const warm = warmAfterTurn(initial, reply, "s1", "/w");
+		const next = (previous: Message) => planTurn(ctx([system(), previous, reply, user("next")]), "/w", warm);
+		assert.equal(next(user("review")).kind, "warm");
+		assert.equal(next({ ...appended, content: [prompt, { type: "text", text: "new evidence" }] }).kind, "fresh");
+	}
 });
 
 test("prefix fingerprints skip transient messages exactly like the stored fingerprint", () => {

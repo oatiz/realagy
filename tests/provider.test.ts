@@ -523,6 +523,50 @@ test("aborting a parallel Pi turn settles the outer request and every inner call
 	assert.equal((driver.activeHandle as FakeHandle).closed, true);
 });
 
+test.each(["read", PARALLEL_TOOL_NAME])("a buffered parallel request does not invalidate the preceding %s results", async (firstName) => {
+	const driver = new FakeDriver();
+	driver.autoFinish = false;
+	const roundTrips = new ToolRoundTrips(driver);
+	const model = toPiModel(TEST_MODELS[0]);
+	const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips });
+	const messages = [system(), user("read files")];
+	const first = stream(model, context([...messages])).result();
+	await vi.waitFor(() => assert.ok(driver.activeHandle));
+	const batch = { calls: [{ name: "read" }, { name: "read" }] };
+	const signal = new AbortController().signal;
+	const replies = Promise.allSettled([
+		roundTrips.onToolCall("a", firstName, firstName === "read" ? {} : batch, signal),
+		roundTrips.onToolCall("b", PARALLEL_TOOL_NAME, batch, signal),
+	]);
+	try {
+		let message = await first;
+		for (const ids of [firstName === "read" ? ["a"] : ["a:1", "a:2"], ["b:1", "b:2"]]) {
+			assert.equal(message.stopReason, "toolUse", message.errorMessage);
+			assert.deepEqual(message.content.flatMap((block) => block.type === "toolCall" ? [block.id] : []), ids);
+			messages.push(message, ...ids.map((id): Message => ({
+				role: "toolResult", toolName: "read", toolCallId: id, content: [{ type: "text", text: id }], isError: false, timestamp: 3,
+			})));
+			if (ids[0] === "b:1") (driver.activeHandle as FakeHandle).complete();
+			message = await stream(model, context([...messages])).result();
+		}
+		assert.equal(message.stopReason, "stop");
+		assert.deepEqual((await replies).map((reply) => reply.status), ["fulfilled", "fulfilled"]);
+		assert.equal(driver.requests.length, 1);
+	} finally {
+		roundTrips.failAll("test done");
+	}
+});
+
+test("a pre-aborted tool request never reaches the Pi tool stream", async () => {
+	const driver = new FakeDriver();
+	const handle = new FakeHandle();
+	driver.activeHandle = handle;
+	const roundTrips = new ToolRoundTrips(driver);
+	await assert.rejects(roundTrips.onToolCall("cancelled", "read", {}, AbortSignal.abort()), /disconnected/);
+	handle.complete();
+	assert.equal(await handle.next(), null);
+});
+
 test.each([{ stale: false }, { stale: true }])("incomplete parallel results fail the batch without re-entering or starting ACP (stale=$stale)", async ({ stale }) => {
 	const driver = new FakeDriver();
 	driver.autoFinish = false;
@@ -1340,6 +1384,29 @@ function toolResult(id: string, text: string): Message {
 	return { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text }], isError: false, timestamp: Date.now() };
 }
 
+test("a live tool result goes only to the fresh replay when the Pi prefix changed", async () => {
+	const driver = new FakeDriver();
+	driver.autoFinish = false;
+	const roundTrips = new ToolRoundTrips(driver);
+	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
+	const model = toPiModel(TEST_MODELS[0]);
+	const published: string[] = [];
+	const sessions: AcpSessions = { onWarm: (warm) => published.push(warm.sessionId) };
+	const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions });
+	const start = stream(model, context([system(), user("original")])).result();
+	await vi.waitFor(() => assert.ok(driver.activeHandle));
+	const pending = roundTrips.onToolCall("tc", "read", {}, new AbortController().signal);
+	const first = await start;
+	driver.autoFinish = true;
+	driver.script = [{ type: "text", delta: "done" }];
+	const next = [system(), user("edited"), first, toolResult("tc", "only-once")];
+	const [old, current] = await Promise.allSettled([pending, stream(model, context(next)).result()]);
+	assert.equal(old.status, "rejected");
+	assert.equal(current.status, "fulfilled");
+	assert.equal(driver.requests[1].prompt.split("only-once").length - 1, 1);
+	assert.deepEqual(published, ["acp-fake-2"]);
+});
+
 test("mid-turn history drops cancel the parked turn and rebuild from current Pi messages", async () => {
 	for (const bytes of [10, 10_000, 200_000]) {
 		const driver = new FakeDriver();
@@ -1392,4 +1459,115 @@ test("an edited aborted assistant cannot reuse its old native session", async ()
 	assert.match(driver.requests[0].prompt, /<pi_history>[\s\S]*edited answer[\s\S]*<\/pi_history>/);
 	assert.ok(driver.requests[0].prompt.endsWith("continue"));
 	assert.ok(!driver.requests[0].prompt.includes("partial answer"));
+});
+
+test("mid-turn model or thinking-effort switch cancels the parked turn instead of reentering the old model", async () => {
+	const planner = toPiModel(TEST_MODELS.find((entry) => entry.id === "gemini-3-8-flash")!);
+	const executor = toPiModel(TEST_MODELS.find((entry) => entry.id === "gemini-4-argon")!);
+
+	// Case 1: first tool call stays on planner (reenters), second tool call switches model + effort.
+	{
+		const driver = new FakeDriver();
+		driver.autoFinish = false;
+		const roundTrips = new ToolRoundTrips(driver);
+		driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
+		const sessions: AcpSessions = {};
+		const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions });
+		try {
+			const turnStart = [system(), user("Plan and execute")];
+			const step1 = collect(stream(planner, context(turnStart), { reasoning: "medium" }));
+			await vi.waitFor(() => assert.equal(driver.requests.length, 1));
+			assert.equal(driver.requests[0]!.model, "gemini-3.8-flash");
+			assert.equal(driver.requests[0]!.effort, "medium");
+
+			const parkedRead = roundTrips.onToolCall("call-read", "read", { path: "src/a.ts" }, new AbortController().signal);
+			const step1Done = (await step1).find((event) => event.type === "done");
+			if (step1Done?.type !== "done") throw new Error("missing step1 toolUse");
+			const readRes: Message = {
+				role: "toolResult",
+				toolCallId: "call-read",
+				toolName: "read",
+				content: [{ type: "text", text: "const a = 1;" }],
+				isError: false,
+				timestamp: 2,
+			};
+
+			// Same model + effort: reenters the parked native turn without starting a 2nd request.
+			const afterRead = [...turnStart, step1Done.message, readRes];
+			const step2 = collect(stream(planner, context(afterRead), { reasoning: "medium" }));
+			assert.deepEqual(await parkedRead, { content: [{ type: "text", text: "const a = 1;" }], isError: false });
+			assert.equal(driver.requests.length, 1, "same model+effort reenters active turn");
+
+			const parkedExit = roundTrips.onToolCall("call-exit", "exit_plan_mode", { plan: "1. Edit a.ts" }, new AbortController().signal);
+			const step2Done = (await step2).find((event) => event.type === "done");
+			if (step2Done?.type !== "done") throw new Error("missing step2 toolUse");
+			const exitRes: Message = {
+				role: "toolResult",
+				toolCallId: "call-exit",
+				toolName: "exit_plan_mode",
+				content: [{ type: "text", text: "Plan mode is off: execution now runs on gemini-4-argon:high." }],
+				isError: false,
+				timestamp: 3,
+			};
+
+			// Switch to executor: must NOT resolve into planner's turn; cancels planner turn and continues warm on executor.
+			const exitRejection = assert.rejects(parkedExit, /aborted|ended/);
+			driver.autoFinish = true;
+			driver.script = [{ type: "text", delta: "Executed on argon" }];
+			const step3Events = await collect(stream(executor, context([...afterRead, step2Done.message, exitRes]), { reasoning: "high" }));
+			await exitRejection;
+			assert.equal(driver.cancels.length, 1);
+			assert.equal(driver.cancels[0], "superseded by a new pi turn");
+			assert.equal(driver.requests.length, 2);
+			assert.equal(driver.requests[1]!.conversationId, "acp-fake-1", "continues the same warm ACP session");
+			assert.equal(driver.requests[1]!.model, "gemini-4-argon");
+			assert.equal(driver.requests[1]!.effort, "high");
+			assert.equal(driver.requests[1]!.contextBlock?.uri, "pi://transcript-delta");
+			assert.match(driver.requests[1]!.contextBlock?.text ?? "", /Plan mode is off: execution now runs on gemini-4-argon:high\./);
+			const done3 = step3Events.find((event) => event.type === "done");
+			assert.equal(done3?.type === "done" && done3.message.model, "gemini-4-argon");
+		} finally {
+			roundTrips.failAll("test done");
+		}
+	}
+
+	// Case 2: same model ID, different thinking effort mid-turn also forces a new configured turn.
+	{
+		const driver = new FakeDriver();
+		driver.autoFinish = false;
+		const roundTrips = new ToolRoundTrips(driver);
+		driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
+		const sessions: AcpSessions = {};
+		const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions });
+		try {
+			const turnStart = [system(), user("Switch effort mid-turn")];
+			const step1 = collect(stream(executor, context(turnStart), { reasoning: "medium" }));
+			await vi.waitFor(() => assert.equal(driver.requests.length, 1));
+			assert.equal(driver.requests[0]!.effort, "medium");
+
+			const parked = roundTrips.onToolCall("call-1", "exit_plan_mode", {}, new AbortController().signal);
+			const step1Done = (await step1).find((event) => event.type === "done");
+			if (step1Done?.type !== "done") throw new Error("missing toolUse");
+			const res: Message = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "exit_plan_mode",
+				content: [{ type: "text", text: "Switched thinking to high" }],
+				isError: false,
+				timestamp: 2,
+			};
+
+			const rejection = assert.rejects(parked, /aborted|ended/);
+			driver.autoFinish = true;
+			driver.script = [{ type: "text", delta: "Done at high" }];
+			await collect(stream(executor, context([...turnStart, step1Done.message, res]), { reasoning: "high" }));
+			await rejection;
+			assert.equal(driver.requests.length, 2);
+			assert.equal(driver.requests[1]!.conversationId, "acp-fake-1");
+			assert.equal(driver.requests[1]!.model, "gemini-4-argon");
+			assert.equal(driver.requests[1]!.effort, "high");
+		} finally {
+			roundTrips.failAll("test done");
+		}
+	}
 });

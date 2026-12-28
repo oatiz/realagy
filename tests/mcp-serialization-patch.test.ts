@@ -5,7 +5,8 @@ import { patchMcpLimitBody, patchMcpSerialization } from "../src/acp/mcp-seriali
 import type { BinaryArch } from "../src/acp/binary-image.js";
 
 type Vector = { platform: string; arch: BinaryArch; kind: "serializer" | "legacy"; selectorOffset: number; selectorSize: number; native: string; contextUnlocked: string };
-const vectors = JSON.parse(fs.readFileSync(new URL("./fixtures/mcp-limit-selectors-1.5.9.json", import.meta.url), "utf8")) as Vector[];
+const vectors = ["1.5.9", "1.6.4"].flatMap((version) =>
+	JSON.parse(fs.readFileSync(new URL(`./fixtures/mcp-limit-selectors-${version}.json`, import.meta.url), "utf8")) as Vector[]);
 
 // Execute the emitted selector instructions, not a restatement of its intended
 // decision table. This keeps tests portable without executing foreign binaries.
@@ -35,8 +36,13 @@ function executeX64(code: Buffer, type: number, legacy: boolean, config: boolean
 	return legacy ? rcx : rdi;
 }
 
-function executeArm(code: Buffer, type: number, legacy: boolean, config: boolean): number {
-	const regs = Array<number>(32).fill(0); regs[0] = type; regs[3] = 16384; regs[4] = 65536; regs[5] = type;
+function executeArm(code: Buffer, type: number, vector: Vector, config: boolean): number {
+	const modern = vector.platform === "macOS 1.6.4";
+	const regs = Array<number>(32).fill(-1);
+	regs[0] = type;
+	regs[modern ? 5 : 3] = 16384;
+	regs[modern ? 6 : 4] = 65536;
+	regs[modern ? 8 : 5] = type;
 	const reg = (r: number) => r === 31 ? 0 : regs[r]!;
 	let pc = 0, equal = false;
 	for (let steps = 0; pc < code.length && steps < 100; steps++) {
@@ -51,14 +57,14 @@ function executeArm(code: Buffer, type: number, legacy: boolean, config: boolean
 		else if ((ins & 0xffffffe0) >>> 0 === 0xaa1f03e0) { regs[rd] = 0; pc += 4; }
 		else if (ins === 0xf94017e1) { regs[1] = 100; pc += 4; }
 		else if (ins === 0xf9400021) { regs[1] = config ? 200 : 0; pc += 4; }
-		else if (ins === 0xf9403c21) { regs[1] = config ? 300 : 0; pc += 4; }
+		else if (ins === (modern ? 0xf9404021 : 0xf9403c21)) { regs[1] = config ? 300 : 0; pc += 4; }
 		else if (ins === 0xb9800022) { assert.equal(regs[1], 300); regs[2] = 65536; pc += 4; }
 		else if (ins === 0xf9400be2) { regs[2] = 16384; pc += 4; }
 		else if (ins === 0xd503201f) pc += 4;
 		else assert.fail(`Unexpected arm64 instruction at ${pc}: ${ins.toString(16)}`);
 	}
 	assert.equal(pc, code.length);
-	return legacy ? regs[2]! : regs[4]!;
+	return regs[vector.kind === "legacy" ? 2 : modern ? 6 : 4]!;
 }
 
 for (const vector of vectors) {
@@ -78,7 +84,7 @@ for (const vector of vectors) {
 				const user = vector.kind === "legacy" ? type === 8 || type === 19 : type === 14;
 				const exempt = vector.kind === "legacy" ? type === 47 : type === 23 || type === 132;
 				const expected = exempt || (user && (unlocked || (vector.kind === "legacy" && !config))) ? 0 : user ? 65536 : 16384;
-				const actual = (vector.arch === "arm64" ? executeArm : executeX64)(code, type, vector.kind === "legacy", config);
+				const actual = vector.arch === "arm64" ? executeArm(code, type, vector, config) : executeX64(code, type, vector.kind === "legacy", config);
 				assert.equal(actual, expected, `step ${type}, config=${config}`);
 			}
 		});
@@ -93,6 +99,10 @@ test("unknown, ambiguous, mismatched-policy, and truncated selectors fail closed
 		assert.throws(() => patchMcpLimitBody(original, v.arch, v.kind, true), /found 0/);
 		assert.throws(() => patchMcpLimitBody(original.subarray(0, v.selectorOffset + v.selectorSize), v.arch, v.kind, false), /found 0/);
 		assert.deepEqual(original, Buffer.from(v.native, "hex"));
+	}
+	for (const kind of ["legacy", "serializer"] as const) {
+		const mixed = vectors.filter((v) => v.arch === "arm64" && v.kind === kind).map((v) => Buffer.from(v.native, "hex"));
+		assert.throws(() => patchMcpLimitBody(Buffer.concat(mixed), "arm64", kind, false), /found 2/);
 	}
 	assert.throws(() => patchMcpSerialization(Buffer.alloc(100)), /expected ELF/);
 });

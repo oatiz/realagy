@@ -278,6 +278,11 @@ test("fetchCliUsage queries live agy acp ConnectRPC HTTP port and falls back to 
 		assert.equal(requests, 2);
 		assert.ok(Date.now() - started < 2000, "CLI fallback still resolves without waiting for post-output teardown");
 		assert.equal(fallbackGroups.length, 3);
+
+		// Managed workers must not run even a working CLI when the endpoint fails or is missing.
+		await assert.rejects(fetchCliUsage(script, { port, allowCliFallback: false }), /CLI fallback disabled/);
+		assert.equal(requests, 3);
+		await assert.rejects(fetchCliUsage(script, { allowCliFallback: false }), /CLI fallback disabled/);
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}

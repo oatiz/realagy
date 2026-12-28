@@ -9,6 +9,10 @@ bun install
 bun run check     # full project typecheck and test suite
 bun run build     # TypeScript typecheck
 bun run test      # run Vitest
+bun run upgrade:check  # only the offline upgrade diagnostic tests
+bun run formal:check  # fast TLA+ model checks, 21 mutation falsifications, and everystate conform traces
+bun run formal:full   # full exhaustive TLA+ suite including the 5.9M-state monolithic broker model
+bun run check:all     # build + unit tests + fast formal verification
 bun run smoke:pi  # load the extension through pi's real loader and list the models
 ```
 
@@ -31,6 +35,27 @@ Protocol tests run against `tests/helpers/fake-acp-server.mjs` instead of agy. I
 | prompt text containing `[subagent]` | An `invoke_subagent` call whose subagent replies through the brain directory |
 | prompt text containing `[invalid]` | agy's `⚠ Model produced invalid output.` retry notice as a message chunk |
 | prompt text containing `[exit]` | The server writes a stderr line and exits with code 3 mid-prompt |
+
+## Compare two archived agy checks
+
+`bun run check` and `bun run check:all` run the diagnostic tests with temporary local fixtures. They do not need an agy installation or a research archive. These tests check the diagnostic, not the installed CLI.
+
+To compare actual module checks, pass the earlier T03A revision first. Run from the repository root:
+
+```sh
+bun run upgrade:triage r4 r7
+bun run upgrade:triage r4 r7 --evidence /path/to/evidence
+```
+
+The default directory is `research/agy-compat/evidence`. The archive is separate from the package. Supply the two `T03A/rN` directories and the reference runs `T03C/r5` (CLI identities), `T02A/r1` (stock initialization), and `T01C/r7` (offline startup). Each directory needs `manifest.json`, `preflight.txt`, `run.txt`, and `events.jsonl`. The command reads these files without starting agy or making network requests. It never substitutes fixtures for missing files.
+
+| Exit | Action |
+| --- | --- |
+| 0 | The archived comparison found no unresolved module changes. Check `delta.recovered` for previously rejected modules. |
+| 1 | Correct the arguments or restore the missing or invalid archive files. The error goes to stderr. |
+| 2 | Inspect the JSON report on stdout. Check `differences`, `omitted`, and `untestedPins` before interpreting each row. |
+
+`missing` means the run did not record a result. `rejected` lists individual module failures. `combinations` separates failures of the combined operations. A `null` delta means the runs cannot be compared for that input. `release` is always `not-assessed`: the report does not verify the current working tree, model access, or live behavior.
 
 ## Live smokes
 

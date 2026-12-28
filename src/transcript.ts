@@ -38,6 +38,8 @@ export interface WarmItem {
 /** What a reusable ACP session is known to hold. */
 export interface WarmSession {
 	sessionId: string;
+	/** Only settled turns can supply a durable native cursor. */
+	nativeStep?: number;
 	cwd: string;
 	/** Number of leading persistent pi messages the session holds. */
 	count: number;
@@ -170,19 +172,30 @@ export function splitUtf8(text: string, maxBytes: number): string[] {
 	return pieces;
 }
 
-/** A transcript resource as prompt input: one block when it fits a single
- *  `session/prompt`, otherwise earlier parts sent ahead of the final prompt,
- *  so the whole transcript reaches agy instead of a truncated one. */
-function transcriptInput(uri: string, prompt: string, header: string, messages: Message[]): AcpInput {
-	const serialized = serializeRange(messages.filter((message) => message.role !== "system"));
-	const body = { text: [header, serialized.text].filter(Boolean).join("\n\n"), images: serialized.images };
-	const pieces = splitUtf8(body.text, MAX_TRANSCRIPT_BYTES);
+/** Keep short deltas in one resource. A large live message can use the same
+ *  text block as a plain user turn, without an extra acknowledgement prompt. */
+function transcriptInput(uri: string, prompt: string, header: string, visible: Message[], budget: number): AcpInput {
+	const { text, images } = serializeRange(visible);
+	const body = [header, text].filter(Boolean).join("\n\n");
+	if (Buffer.byteLength(body) <= MAX_TRANSCRIPT_BYTES) return { prompt, images, contextBlock: { uri, text: body } };
+	if (budget > MAX_TRANSCRIPT_BYTES && images.length === 0) {
+		const start = liveInputStart(visible);
+		const live = visible.slice(start).map(message => contentText(message.content)).filter(Boolean).join("\n\n");
+		if (live) {
+			const previous = serializeRange(visible.slice(0, start)).text;
+			const context = [prompt, header, previous].filter(Boolean).join("\n\n");
+			const bytes = Buffer.byteLength(context);
+			if (bytes <= MAX_TRANSCRIPT_BYTES && bytes + 2 + Buffer.byteLength(live) <= budget) {
+				return { prompt: live, images, contextBlock: { uri, text: context } };
+			}
+		}
+	}
+	const pieces = splitUtf8(body, MAX_TRANSCRIPT_BYTES);
 	const total = pieces.length;
 	const last = pieces[total - 1] ?? "";
-	if (total === 1) return { prompt, images: body.images, contextBlock: { uri, text: last } };
 	return {
 		prompt: `${prompt}\n\nThis message carries part ${total} of ${total} of the pi transcript; parts 1-${total - 1} came in the previous messages.`,
-		images: body.images,
+		images,
 		contextBlock: { uri, text: last },
 		parts: pieces.slice(0, -1).map((text, index) => ({ prompt: transcriptPartPrompt(index + 1, total), contextBlock: { uri, text } })),
 	};
@@ -348,12 +361,7 @@ export function serializeHistoryReplay(messages: readonly Message[], maxBytes: n
 	return historyReplay(messages, maxBytes).text;
 }
 
-/** One fresh ACP prompt: Pi system instructions, bounded `<pi_history>`, then
- *  the newest input verbatim. No native snapshot or SQLite rewrite is involved. */
-export function freshInput(context: TranscriptContext, maxBytes = UNLOCKED_REPLAY_BUDGET_BYTES): AcpInput {
-	// Fresh requests must include transient current-turn injections exactly once;
-	// only warm-prefix bookkeeping excludes them.
-	const visible = context.messages.filter((message) => message.role !== "system");
+function liveInputStart(visible: readonly Message[]): number {
 	// pi-lens can append separate ephemeral user messages after the actual input.
 	// Keep them together without treating earlier completed user turns as live.
 	let inputStart = visible.length;
@@ -368,6 +376,14 @@ export function freshInput(context: TranscriptContext, maxBytes = UNLOCKED_REPLA
 		const first = visible[inputStart];
 		if (!first || first.role !== "user" || isHistorySummary(first)) inputStart++;
 	}
+	return inputStart;
+}
+
+/** One fresh ACP prompt: Pi system instructions, bounded `<pi_history>`, then
+ *  the newest input verbatim. No native snapshot or SQLite rewrite is involved. */
+export function freshInput(context: TranscriptContext, maxBytes = UNLOCKED_REPLAY_BUDGET_BYTES, extraToolsText?: string): AcpInput {
+	const visible = context.messages.filter((message) => message.role !== "system");
+	const inputStart = liveInputStart(visible);
 	const history = visible.slice(0, inputStart);
 	const trailing = visible.slice(inputStart);
 	const texts: string[] = [];
@@ -382,8 +398,11 @@ export function freshInput(context: TranscriptContext, maxBytes = UNLOCKED_REPLA
 	const live = texts.join("\n\n") || (trailing.length > 0 && images.length > 0 ? IMAGE_ONLY_PROMPT : EMPTY_INPUT_CONTINUATION);
 	const systemText = renderPiSystemPrompt(context.messages);
 	const system = systemText ? `<pi-system>\n${systemText}\n</pi-system>` : "";
+	const extra = extraToolsText?.trim() || "";
 	// The bridge may declare tools pi has not activated (src/bridge-catalog.ts).
-	const tools = getCurrentSystemMessage(context.messages as Message[]) ? `<pi-tools>\n${activeToolsText(toolsKey(context), false)}\n</pi-tools>` : "";
+	const tools = getCurrentSystemMessage(context.messages as Message[])
+		? `<pi-tools>\n${activeToolsText(toolsKey(context), false)}${extra ? `\n${extra}` : ""}\n</pi-tools>`
+		: extra;
 	const fixedBytes = Buffer.byteLength([system, tools, live].filter(Boolean).join("\n\n"), "utf8");
 	const historyBytes = Math.max(0, maxBytes - fixedBytes - Buffer.byteLength("<pi_history>\n\n</pi_history>\n\n", "utf8") - 128);
 	const replay = historyReplay(history, historyBytes);
@@ -508,12 +527,24 @@ export function fingerprint(messages: Message[]): string {
 	return hash.digest("hex");
 }
 
+/** Only the checkpoint omits appended pi-lens guidance. The live prompt still carries it. */
+function withoutLensGuidance(message: Message): Message {
+	if (message.role !== "user") return message;
+	if (typeof message.content === "string") {
+		return { ...message, content: message.content.replace(EPHEMERAL_USER_INLINE, "") };
+	}
+	const content = message.content
+		.filter((block) => block.type !== "text" || !EPHEMERAL_USER_PREFIX.test(block.text.trimStart()))
+		.map((block) => block.type === "text" ? { ...block, text: block.text.replace(EPHEMERAL_USER_INLINE, "") } : block);
+	return { ...message, content };
+}
+
 /** Unlike `fingerprint`, this includes content mutations that preserve message
  *  identity: realctx drops, image removal, and native/history summaries. */
 export function contentFingerprint(messages: Message[]): string {
 	const hash = createHash("sha256");
 	for (const message of persistentMessages(messages)) {
-		const serialized = serializeMessage(message, 0);
+		const serialized = serializeMessage(withoutLensGuidance(message), 0);
 		hash.update(JSON.stringify([
 			message.role,
 			serialized.text,
@@ -702,6 +733,15 @@ export function toolsKey(context: TranscriptContext): string {
 	return getCurrentTools(context.messages).map((tool) => tool.name).filter((name) => !UNBRIDGED_TOOLS.has(name)).sort((a, b) => a.localeCompare(b)).join(",");
 }
 
+/** Tool state fingerprint stored in `WarmSession.tools`: equals `toolsKey`
+ *  when `extraToolsText` is empty, and incorporates a hash of `extraToolsText`
+ *  when non-empty so schema-only extra-tool changes still trigger updates. */
+export function toolsSignature(context: TranscriptContext, extraToolsText?: string): string {
+	const base = toolsKey(context);
+	const extra = extraToolsText?.trim();
+	return extra ? `${base}|extra:${shortHash(extra)}` : base;
+}
+
 interface PersistentEntry {
 	index: number;
 	message: Message;
@@ -713,18 +753,21 @@ class TranscriptIndex {
 	readonly context: TranscriptContext;
 	readonly messages: Message[];
 	readonly replayBudgetBytes: number;
+	readonly extraToolsText: string | undefined;
 	#persistent: PersistentEntry[] | undefined;
 	/** prefixHashes[k] = fingerprint of the first k persistent messages. */
 	#prefixHashes: string[] | undefined;
 	#body: BodyEntry[] | undefined;
 	#fresh: AcpInput | undefined;
 	#tools: string | undefined;
+	#toolsSignature: string | undefined;
 	#systemPrompt: string | undefined;
 
-	constructor(context: TranscriptContext, replayBudgetBytes = UNLOCKED_REPLAY_BUDGET_BYTES) {
+	constructor(context: TranscriptContext, replayBudgetBytes = UNLOCKED_REPLAY_BUDGET_BYTES, extraToolsText?: string) {
 		this.context = context;
 		this.messages = context.messages;
 		this.replayBudgetBytes = replayBudgetBytes;
+		this.extraToolsText = extraToolsText?.trim() || undefined;
 	}
 
 	/** Persistent (non-ephemeral) messages with their transcript index; the
@@ -782,13 +825,18 @@ class TranscriptIndex {
 
 
 	fresh(): AcpInput {
-		this.#fresh ??= freshInput(this.context, this.replayBudgetBytes);
+		this.#fresh ??= freshInput(this.context, this.replayBudgetBytes, this.extraToolsText);
 		return this.#fresh;
 	}
 
 	tools(): string {
 		this.#tools ??= toolsKey(this.context);
 		return this.#tools;
+	}
+
+	toolsSignature(): string {
+		this.#toolsSignature ??= toolsSignature(this.context, this.extraToolsText);
+		return this.#toolsSignature;
 	}
 
 	systemPrompt(): string {
@@ -802,6 +850,7 @@ export type TurnPlan =
 	| {
 		kind: "warm";
 		sessionId: string;
+		expectedStep?: number;
 		input: AcpInput;
 		fallback: AcpInput;
 		deltaMessages: number;
@@ -835,7 +884,7 @@ function planFromMatch(index: TranscriptIndex, match: WarmMatch): TurnPlan {
 	const systemPrompt = index.systemPrompt();
 	const systemChanged = systemPrompt !== warm.systemPrompt && getCurrentSystemPrompt(index.messages) !== warm.systemPrompt;
 	const tools = index.tools();
-	const toolsChanged = tools !== warm.tools;
+	const toolsChanged = index.toolsSignature() !== warm.tools;
 	const visible = delta.filter((message) => message.role !== "system");
 	let input: AcpInput;
 	if (!systemChanged && !toolsChanged && visible.every((message) => message.role === "user")) {
@@ -860,14 +909,15 @@ function planFromMatch(index: TranscriptIndex, match: WarmMatch): TurnPlan {
 			const systemUpdate = prefixMatches ? (renderSystemDelta(delta) || systemPrompt) : systemPrompt;
 			if (systemUpdate) headers.push(`<pi-system-update>\n${systemUpdate}\n</pi-system-update>`);
 		}
-		if (toolsChanged) headers.push(toolsUpdate(tools));
-		input = transcriptInput("pi://transcript-delta", DELTA_PROMPT, headers.join("\n\n"), visible);
+		if (toolsChanged) headers.push(toolsUpdate(tools, index.extraToolsText));
+		input = transcriptInput("pi://transcript-delta", DELTA_PROMPT, headers.join("\n\n"), visible, index.replayBudgetBytes);
 	}
 	return {
 		kind: "warm",
 		sessionId: warm.sessionId,
 		input,
-		fallback: index.fresh(),
+		expectedStep: warm.nativeStep,
+		get fallback() { return index.fresh(); },
 		deltaMessages: delta.length,
 	};
 }
@@ -882,13 +932,20 @@ function activeToolsText(tools: string, changed: boolean): string {
 
 /** The active pi tool set (a `toolsKey`) after it changed since the
  *  session's warm snapshot. */
-export function toolsUpdate(tools: string): string {
-	return `<pi-tools-update>\n${activeToolsText(tools, true)}\n</pi-tools-update>`;
+export function toolsUpdate(tools: string, extraToolsText?: string): string {
+	const extra = extraToolsText?.trim() || "";
+	return `<pi-tools-update>\n${activeToolsText(tools, true)}${extra ? `\n${extra}` : ""}\n</pi-tools-update>`;
 }
 
 
-export function planTurn(context: TranscriptContext, cwd: string, warm: WarmSession | undefined, replayBudgetBytes?: number): TurnPlan {
-	const index = new TranscriptIndex(context, replayBudgetBytes);
+export function planTurn(
+	context: TranscriptContext,
+	cwd: string,
+	warm: WarmSession | undefined,
+	replayBudgetBytes?: number,
+	extraToolsText?: string,
+): TurnPlan {
+	const index = new TranscriptIndex(context, replayBudgetBytes, extraToolsText);
 	return planFromMatch(index, matchWarmPrefix(index, cwd, warm));
 }
 
@@ -900,6 +957,7 @@ export function warmAfterTurn(
 	final: AssistantMessage,
 	sessionId: string,
 	cwd: string,
+	extraToolsText?: string,
 ): WarmSession {
 	const messages = [...persistentMessages(context.messages), final];
 	const warm: WarmSession = {
@@ -911,7 +969,7 @@ export function warmAfterTurn(
 		keys: nonHistoryKeys(messages),
 		items: warmItemsForMessages(messages),
 		systemPrompt: renderPiSystemPrompt(context.messages),
-		tools: toolsKey(context),
+		tools: toolsSignature(context, extraToolsText),
 	};
 	return warm;
 }
@@ -921,7 +979,7 @@ export const WARM_SESSION_ENTRY = "realagy-warm-session";
 export interface SessionEntryLike {
 	type?: string;
 	customType?: string;
-	data?: Partial<WarmSession> | null;
+	data?: (Partial<WarmSession> & { piSessionId?: string }) | null;
 }
 
 function toWarmItemEntry(raw: unknown): WarmItem | null {
@@ -955,14 +1013,19 @@ function toWarmSession(data: Partial<WarmSession> | null | undefined): WarmSessi
 	return warm;
 }
 
-/** Restore only the latest warm entry on Pi's current branch. Off-branch entries
- *  are deliberately ignored: rewinds and edits rebuild instead of guessing agy state. */
-export function restoreWarmSessions(branchEntries: readonly SessionEntryLike[]): { warm: WarmSession | undefined } {
+/** Forks copy custom entries. Never trust another Pi session's checkpoint or fall back to an older one. */
+export function restoreWarmSessions(branchEntries: readonly SessionEntryLike[], piSessionId: string): { warm: WarmSession | undefined } {
 	for (let index = branchEntries.length - 1; index >= 0; index--) {
 		const entry = branchEntries[index]!;
 		if (entry.type !== "custom" || entry.customType !== WARM_SESSION_ENTRY) continue;
-		const warm = toWarmSession(entry.data);
-		if (warm) return { warm };
+		const data = entry.data;
+		if (!piSessionId || data?.piSessionId !== piSessionId) break;
+		const step = data.nativeStep;
+		if (typeof step !== "number" || !Number.isSafeInteger(step) || step < 0) break;
+		const warm = toWarmSession(data);
+		if (!warm) break;
+		warm.nativeStep = step;
+		return { warm };
 	}
 	return { warm: undefined };
 }

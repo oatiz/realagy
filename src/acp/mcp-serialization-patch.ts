@@ -1,7 +1,6 @@
 // The output decorator is only the first MCP clamp. Both trajectory converters
-// also limit each rendered tool result. Bypass only MCP (legacy oneof 47,
-// Cortex step 132), preserving every other type's limit and USER_INPUT policy.
-// Verified against official agy 1.5.9 Linux/Windows x64 and macOS arm64.
+// also limit each rendered tool result. Preserve USER_INPUT policy and only
+// change the tool-result cases (legacy MCP oneof 47, Cortex generic tool 132).
 import { buildGoFunctions, findGoText } from "./go-symbols.js";
 import { inspectExecutable, type BinaryArch } from "./binary-image.js";
 
@@ -57,6 +56,7 @@ class Slot {
 
 const X64_SERIALIZER = hex("83fa0e750a488bbc2438020000eb1183fa17750431ffeb08488bbc2430020000");
 const ARM_SERIALIZER = words(0x710038bf, 0x540000c0, 0x71005cbf, 0x54000061, 0xaa1f03e4, 0x14000002, 0xaa0303e4);
+const ARM_SERIALIZER_164 = words(0x7100391f, 0x540000c0, 0x71005d1f, 0x54000061, 0xaa1f03e6, 0x14000002, 0xaa0503e6);
 const X64_LEGACY = hex("83f808740583f8137526488b4c2420488b094885c97412488b49780f1f4400004885c974048b09eb0231c94863c9eb05488b4c2408");
 const ARM_LEGACY = words(
 	0x7100201f, 0x54000060, 0x71004c1f, 0x54000161,
@@ -65,9 +65,15 @@ const ARM_LEGACY = words(
 	0x93407c22, 0x14000002, 0xf9400be2,
 );
 
-function serializerSlot(arch: BinaryArch, unlocked: boolean): Buffer {
+function serializerSlot(arch: BinaryArch, unlocked: boolean, modern: boolean): Buffer {
 	const s = new Slot();
 	if (arch === "arm64") {
+		if (modern) {
+			// 1.6.4: w8 is the step, x5 the ordinary limit, x6 the user limit and result.
+			s.put(words(0x7100391f, unlocked ? 0x9a8503e6 : 0x9a8500c6));
+			s.put(words(0x71005d1f, 0x9a8603e6, 0x7102111f, 0x9a8603e6));
+			return s.finish(ARM_SERIALIZER_164.length, true);
+		}
 		// x4 already holds the user limit, x3 the ordinary step limit, w5 type.
 		s.put(words(0x710038bf, unlocked ? 0x9a8303e4 : 0x9a830084)); // cmp 14; csel
 		s.put(words(0x71005cbf, 0x9a8403e4)); // step 23 keeps its native zero limit
@@ -89,7 +95,7 @@ function serializerSlot(arch: BinaryArch, unlocked: boolean): Buffer {
 	return s.finish(X64_SERIALIZER.length);
 }
 
-function legacySlot(arch: BinaryArch, unlocked: boolean): Buffer {
+function legacySlot(arch: BinaryArch, unlocked: boolean, userLimitLoad: number): Buffer {
 	const s = new Slot();
 	if (arch === "arm64") {
 		s.put(word(0x7100bc1f)); s.branch(0x54000000, "zero"); // WhichStep == 47
@@ -102,7 +108,7 @@ function legacySlot(arch: BinaryArch, unlocked: boolean): Buffer {
 			s.put(word(0x7a531804)); s.branch(0x54000001, "ordinary");
 			s.put(words(0xf94017e1, 0xf9400021));
 			s.branch(0xb4000001, "zero"); // cbz x1
-			s.put(word(0xf9403c21)); s.branch(0xb4000001, "zero");
+			s.put(word(userLimitLoad)); s.branch(0xb4000001, "zero");
 			s.put(word(0xb9800022)); s.branch(0x14000000, "end"); // ldrsw x2,[x1]
 		}
 		if (unlocked) s.branch(0x14000000, "ordinary");
@@ -123,12 +129,15 @@ function legacySlot(arch: BinaryArch, unlocked: boolean): Buffer {
 	return s.finish(X64_LEGACY.length);
 }
 
-/** Pure, bounded function-body patch, exported for native-vector regression tests. */
-export function patchMcpLimitBody(body: Buffer, arch: BinaryArch, kind: "serializer" | "legacy", userInputUnlocked: boolean): { data: Buffer; offset: number } {
+function limitLayout(arch: BinaryArch, kind: "serializer" | "legacy", userInputUnlocked: boolean, modern: boolean) {
 	const patterns = arch === "arm64"
-		? { serializer: ARM_SERIALIZER, legacy: ARM_LEGACY }
+		? { serializer: modern ? ARM_SERIALIZER_164 : ARM_SERIALIZER, legacy: ARM_LEGACY }
 		: { serializer: X64_SERIALIZER, legacy: X64_LEGACY };
 	const original = Buffer.from(patterns[kind]);
+	// The legacy user-limit pointer moved from +120 to +128. Match and emit
+	// the same load, including when context unlocking is disabled.
+	const userLimitLoad = modern ? 0xf9404021 : 0xf9403c21;
+	if (modern && kind === "legacy") original.writeUInt32LE(userLimitLoad, 28);
 	if (userInputUnlocked) {
 		if (kind === "serializer") {
 			if (arch === "arm64") original.writeUInt32LE(0x54000060, 4);
@@ -139,20 +148,30 @@ export function patchMcpLimitBody(body: Buffer, arch: BinaryArch, kind: "seriali
 			original.set(hex("31c0e927000000"), 10);
 		}
 	}
-	const replacement = kind === "serializer" ? serializerSlot(arch, userInputUnlocked) : legacySlot(arch, userInputUnlocked);
+	const replacement = kind === "serializer" ? serializerSlot(arch, userInputUnlocked, modern) : legacySlot(arch, userInputUnlocked, userLimitLoad);
 	// Require the native merge instruction too. A coincidental byte sequence
 	// elsewhere in a function must not be accepted as a valid selector.
 	const merges = arch === "arm64"
-		? { serializer: word(0xf100009f), legacy: word(0xaa0203e0) }
+		? { serializer: word(modern ? 0xf10000df : 0xf100009f), legacy: word(0xaa0203e0) }
 		: { serializer: hex("4885ff"), legacy: hex("4889c8") };
-	const merge = merges[kind];
-	const matches: number[] = [];
-	for (let at = 0; at + original.length + merge.length <= body.length; at += arch === "arm64" ? 4 : 1) {
-		if (!body.subarray(at + original.length, at + original.length + merge.length).equals(merge)) continue;
-		if (body.subarray(at, at + original.length).equals(original) || body.subarray(at, at + original.length).equals(replacement)) matches.push(at);
+	return { original, replacement, merge: merges[kind] };
+}
+
+/** Require one slot across all supported layouts, not one per layout. */
+export function patchMcpLimitBody(body: Buffer, arch: BinaryArch, kind: "serializer" | "legacy", userInputUnlocked: boolean): { data: Buffer; offset: number } {
+	const matches = new Map<number, Buffer>();
+	for (const modern of arch === "arm64" ? [false, true] : [false]) {
+		const { original, replacement, merge } = limitLayout(arch, kind, userInputUnlocked, modern);
+		for (let at = 0; at + original.length + merge.length <= body.length; at += arch === "arm64" ? 4 : 1) {
+			if (!body.subarray(at + original.length, at + original.length + merge.length).equals(merge)) continue;
+			const slot = body.subarray(at, at + original.length);
+			// Both unlocked legacy layouts produce the same bytes at the same offset.
+			if (slot.equals(original) || slot.equals(replacement)) matches.set(at, replacement);
+		}
 	}
-	const [offset] = matches;
-	if (matches.length !== 1 || offset === undefined) fail(`${kind} MCP limit selector: expected one verified ${arch} layout, found ${matches.length}`);
+	const match = matches.entries().next().value;
+	if (matches.size !== 1 || !match) fail(`${kind} MCP limit selector: expected one verified ${arch} layout, found ${matches.size}`);
+	const [offset, replacement] = match;
 	const data = Buffer.from(body);
 	replacement.copy(data, offset);
 	return { data, offset };

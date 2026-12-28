@@ -34,12 +34,15 @@ export interface RealagyConfig extends ModelLimitOverrides {
 	/** Derive a private agy copy that sends complete individual and parallel MCP
 	 * results to the model instead of agy's truncated preview. Default on. */
 	fullMcpOutput: boolean;
-	/** Run Agy with realagy's hidden agent profile (Pi's prompt and tools only)
+	/** Run Agy with realagy's hidden agent profile (Pi tools, native image viewing)
 	 * instead of Agy's default agent. */
 	agentProfile: boolean;
 	/** Inactivity guard in minutes: no agy output for this long fails the
 	 * turn. 0, the default, disables the guard. */
 	inactivityMin?: number;
+	/** Idle shutdown timeout in minutes for the shared agy backend.
+	 *  0, the default, disables idle shutdown. File-only. */
+	idleShutdownMin?: number;
 	/** Which inactive pi tools the bridge declares (src/bridge-catalog.ts).
 	 *  undefined = `balanced`. File-only. */
 	toolCatalog?: ToolCatalog;
@@ -166,6 +169,7 @@ export function normalizeRealagyConfig(raw: unknown): RealagyConfig {
 	const maxOutputTokensOverrides = normalizeModelLimitOverrides(record.maxOutputTokensOverrides);
 	// 0 is a valid choice (guard off), so it bypasses parsePositiveInt.
 	const inactivityMin = record.inactivityMin === 0 ? 0 : parsePositiveInt(record.inactivityMin);
+	const idleShutdownMin = record.idleShutdownMin === 0 ? 0 : parsePositiveInt(record.idleShutdownMin);
 	const toolCatalog = TOOL_CATALOGS.find((catalog) => catalog === record.toolCatalog);
 	const instructions = typeof record.instructions === "string" ? record.instructions.replace(/\r\n?/g, "\n").trim() : "";
 	const result: RealagyConfig = { noAutoCompaction, fullMcpOutput, agentProfile };
@@ -174,6 +178,7 @@ export function normalizeRealagyConfig(raw: unknown): RealagyConfig {
 	if (maxOutputTokens !== undefined) result.maxOutputTokens = maxOutputTokens;
 	if (maxOutputTokensOverrides !== undefined) result.maxOutputTokensOverrides = maxOutputTokensOverrides;
 	if (inactivityMin !== undefined) result.inactivityMin = inactivityMin;
+	if (idleShutdownMin !== undefined) result.idleShutdownMin = idleShutdownMin;
 	if (toolCatalog !== undefined) result.toolCatalog = toolCatalog;
 	if (instructions) result.instructions = instructions;
 	return result;
@@ -233,6 +238,7 @@ export function formatConfigSummary(config: RealagyConfig, file: string = realag
 		),
 		`  Pi max output tokens: ${formatConfigLimit(config.maxOutputTokens)}`,
 		`  Inactivity timeout: ${config.inactivityMin ? `${config.inactivityMin} min` : config.inactivityMin === undefined ? "disabled (default)" : "disabled"}`,
+		`  Idle shutdown: ${config.idleShutdownMin ? `${config.idleShutdownMin} min` : config.idleShutdownMin === undefined ? "disabled (default)" : "disabled"}`,
 		`  Tool catalog: ${config.toolCatalog ?? "balanced (default)"}`,
 		`  Custom instructions: ${config.instructions ? `${config.instructions.length} characters` : "none"}`,
 		...Object.entries(config.maxOutputTokensOverrides ?? {}).map(
@@ -271,6 +277,7 @@ function withUpdatedSetting(current: RealagyConfig, id: string, rawValue: string
 	if (current.contextWindowOverrides !== undefined) next.contextWindowOverrides = current.contextWindowOverrides;
 	if (current.maxOutputTokensOverrides !== undefined) next.maxOutputTokensOverrides = current.maxOutputTokensOverrides;
 	if (current.inactivityMin !== undefined) next.inactivityMin = current.inactivityMin;
+	if (current.idleShutdownMin !== undefined) next.idleShutdownMin = current.idleShutdownMin;
 	if (current.toolCatalog !== undefined) next.toolCatalog = current.toolCatalog;
 	if (current.instructions !== undefined) next.instructions = current.instructions;
 	return next;
@@ -508,7 +515,7 @@ export class RealagySettingsComponent implements Component, Focusable {
 			{
 				id: "agentProfile",
 				label: "Pi-only agent profile",
-				description: "Run Agy with realagy's hidden agent profile (Pi's prompt and tools only); false keeps Agy's default agent",
+				description: "Use Pi's tools, with native read_file for user-provided image paths and offloaded images; false keeps Agy's default agent",
 				currentValue: this.#state.agentProfile ? "true" : "false",
 				values: ["true", "false"],
 			},

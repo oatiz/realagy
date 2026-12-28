@@ -57,11 +57,6 @@ function rewriteExperiment(value: unknown): { changed: boolean; value: unknown }
 	return { changed: disableConfig(wrapper), value: wrapper };
 }
 
-function hasCheckpointer(modelExperiments: unknown): boolean {
-	const experiments = object(object(modelExperiments)?.experiments);
-	return experiments !== undefined && Object.keys(experiments).some((key) => key.startsWith(CHECKPOINTER_PREFIX));
-}
-
 export interface CatalogModelLimits {
 	contextWindow?: number;
 	maxTokens?: number;
@@ -100,6 +95,7 @@ export function extractCatalogModelLimits(payload: unknown): Map<string, Catalog
 /** Rewrite Agy's local checkpointer controls in-place. Returns the number of
  * changed experiment configurations (not the number of changed fields). */
 export function rewriteModelCatalog(payload: unknown): number {
+	const changedExperiments = new WeakSet<JsonObject>();
 	let changed = 0;
 	const visit = (node: unknown): void => {
 		if (Array.isArray(node)) {
@@ -108,20 +104,22 @@ export function rewriteModelCatalog(payload: unknown): number {
 		}
 		const record = object(node);
 		if (!record) return;
-		if (hasCheckpointer(record.modelExperiments)) {
-			if (typeof record.maxTokens === "number") record.maxTokens = DISABLED_MODEL_MAX_TOKENS;
-			if (typeof record.max_tokens === "number") record.max_tokens = DISABLED_MODEL_MAX_TOKENS;
-		}
 		for (const [key, value] of Object.entries(record)) {
 			if (key.startsWith(CHECKPOINTER_PREFIX)) {
 				const rewritten = rewriteExperiment(value);
 				if (rewritten.changed) {
 					record[key] = rewritten.value;
+					changedExperiments.add(record);
 					changed += 1;
 				}
 			} else {
 				visit(value);
 			}
+		}
+		const experiments = object(object(record.modelExperiments)?.experiments);
+		if (experiments && changedExperiments.has(experiments)) {
+			if (typeof record.maxTokens === "number") record.maxTokens = DISABLED_MODEL_MAX_TOKENS;
+			if (typeof record.max_tokens === "number") record.max_tokens = DISABLED_MODEL_MAX_TOKENS;
 		}
 	};
 	visit(payload);

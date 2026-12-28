@@ -121,6 +121,30 @@ test("macOS arm64 Mach-O replaces only B.LE with a target-preserving B", () => {
 	assert.equal(patched.data.readUInt32LE(0x204), 0x14000017);
 });
 
+test("1.6.4 arm64 decorator returns the original tool and rejects a different return site", () => {
+	const source = machoFixture();
+	const entry = 0x200;
+	const branch = entry + 240;
+	const originalTool = entry + 388;
+	source.fill(0, entry);
+	source.set(Buffer.from("027c40935f0000f1ad040054e22300f9e0077cb2", "hex"), branch - 8);
+	source.set(Buffer.from("e08747a9fd835ff8fe0747f8c0035fd6", "hex"), originalTool);
+	const before = Buffer.from(source);
+	const patched = patchAgyOutputTruncation(source);
+	assert.deepEqual(source, before);
+	assert.equal(patched.offset, branch);
+	assert.equal(patched.target, 0x100001000 + originalTool - entry);
+	assert.equal(patched.data.readUInt32LE(branch), 0x14000025);
+	assert(changedOffsets(before, patched.data).every(i => i >= branch && i < branch + 4));
+	for (const at of [branch - 4, branch, branch + 4, originalTool, originalTool + 12]) {
+		const changed = Buffer.from(source);
+		changed[at] ^= 0x20;
+		assert.throws(() => patchAgyOutputTruncation(changed), /found 0/);
+	}
+	source.set(machoFixture().subarray(entry, entry + 16), entry);
+	assert.throws(() => patchAgyOutputTruncation(source), /found 2/);
+});
+
 test("unverified architecture and format combinations are rejected", () => {
 	const linuxArm = fixture();
 	linuxArm.writeUInt16LE(183, 18);

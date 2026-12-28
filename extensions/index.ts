@@ -1,25 +1,29 @@
-// Minimal realagy provider: official ACP transport, pi-native tools.
-// There is intentionally no stream-json engine, delegation tool, or global
-// MCP registration. agy runs realagy's hidden agent profile, which
-// replaces agy's own prompt and tools with pi's (src/agent-profile.ts); without
-// it, a system-prompt policy steers the model to pi's tools, and agy's own
-// tool use stays visible.
+// Minimal realagy provider: shared AgyBroker + BrokerClientDriver over official ACP,
+// with pi-native tools. There is intentionally no stream-json engine, delegation tool,
+// or global MCP registration. Parent Pi embeds AgyBroker (lazy single agy per session
+// group, zero backends at startup); managed Herald workers attach over IPC as clients
+// and never spawn local agy or pi-bridge instances.
 
+import crypto from "node:crypto";
 import { createProvider, getCurrentSystemMessage, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { AcpDriver } from "../src/acp/driver.js";
-import { agentProfile, installAgentProfile } from "../src/agent-profile.js";
 import { backgroundMessageText, defaultBrainDir } from "../src/acp/background.js";
-import { AGY_BACKGROUND_MESSAGE, renderBackgroundCard, type BackgroundCardDetails } from "../src/background-card.js";
-import { fetchCliUsage, UsageMeter } from "../src/quota.js";
-import type { AcpSessions } from "../src/provider.js";
-import { defaultConversationsDir } from "../src/acp/step-usage.js";
 import { SessionRetention } from "../src/acp/session-retention.js";
 import { ensureAgyReady, MANUAL_SETUP, resolveAgyBinary } from "../src/acp/setup.js";
-import { bridgedPiTools, bridgeInputSchema, declaresToolArgument, dispatchablePiTool } from "../src/bridge-catalog.js";
-import { startMcpServer, TOKEN_HEADER, type McpServerHandle } from "../src/mcp-server.js";
-import { entriesFromAcpModels, toPiModel, type AgyModelEntry } from "../src/models.js";
+import { defaultConversationsDir } from "../src/acp/step-usage.js";
+import { AGY_BACKGROUND_MESSAGE, renderBackgroundCard, type BackgroundCardDetails } from "../src/background-card.js";
+import { bridgedPiTools, declaresToolArgument, dispatchablePiTool, type BridgeToolInfo } from "../src/bridge-catalog.js";
+import { AgyBroker } from "../src/broker/broker.js";
+import { BrokerClientDriver } from "../src/broker/client-driver.js";
+import { resolveBrokerRole } from "../src/broker/discovery.js";
+import { BrokerError, PI_CALL_TOOL_NAME, type BrokerTransport } from "../src/broker/protocol.js";
+import { IpcBrokerTransport } from "../src/broker/transport.js";
 import { loadModelCache, saveModelCache } from "../src/model-cache.js";
+import { toPiModel, type AgyModelEntry } from "../src/models.js";
+import { AgyWorkPanel } from "../src/native-tools.js";
+import { PARALLEL_TOOL_NAME, parallelErrorResult, parseParallelCalls } from "../src/parallel.js";
+import { createStreamSimple, failParkedCalls, POLL_TOOL_NAME, ToolRoundTrips, type AcpSessions } from "../src/provider.js";
+import { fetchCliUsage, UsageMeter } from "../src/quota.js";
 import {
 	editRealagyConfigMenu,
 	formatConfigSummary,
@@ -29,18 +33,18 @@ import {
 	saveRealagyConfig,
 	type RealagyConfig,
 } from "../src/settings.js";
-import { AgyWorkPanel } from "../src/native-tools.js";
-import { createStreamSimple, failParkedCalls, POLL_TOOL_NAME, ToolRoundTrips } from "../src/provider.js";
-import { toolPolicyPrompt } from "../src/tool-policy.js";
-import {
-	PARALLEL_TOOL_INFO,
-	PARALLEL_TOOL_NAME,
-	parallelErrorResult,
-	parseParallelCalls,
-} from "../src/parallel.js";
-import { LOCKED_REPLAY_BUDGET_BYTES, restoreWarmSessions, UNLOCKED_REPLAY_BUDGET_BYTES, WARM_SESSION_ENTRY, type SessionEntryLike, type WarmSession } from "../src/transcript.js";
 import { treeRestoreExtras, type LoadoutEntry } from "../src/tool-loadout.js";
+import { classifySessionTools, extraToolsBlock, toolPolicyPrompt } from "../src/tool-policy.js";
+import {
+	LOCKED_REPLAY_BUDGET_BYTES,
+	restoreWarmSessions,
+	UNLOCKED_REPLAY_BUDGET_BYTES,
+	WARM_SESSION_ENTRY,
+	type SessionEntryLike,
+	type WarmSession,
+} from "../src/transcript.js";
 import { traceUsage } from "../src/usage-trace.js";
+
 /** Widget key of the live panel of running agy work. */
 const AGY_WORK_WIDGET = "agy-work";
 
@@ -51,17 +55,53 @@ const SIGN_IN = [
 	"Then run /realagy setup again.",
 ].join("\n");
 
+const COLD_CACHE_HINT =
+	"Antigravity CLI detected, but no models are cached yet. Run /realagy refresh or /realagy setup when ready.";
+
+/** True when startup env/CLI arguments explicitly target an Antigravity model/provider. */
+export function wantsAntigravityOnStartup(
+	env: NodeJS.ProcessEnv = process.env,
+	argv: readonly string[] = process.argv,
+): boolean {
+	if (env.PI_HERALD_LAUNCH_MODEL?.trim().startsWith("antigravity/")) return true;
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--") break;
+		if (arg === "--provider" && argv[i + 1] === "antigravity") return true;
+		if (arg === "--provider=antigravity") return true;
+		if (arg === "--model" && argv[i + 1]?.startsWith("antigravity/")) return true;
+		if (arg?.startsWith("--model=antigravity/")) return true;
+	}
+	return false;
+}
+
+/** Fail-closed transport for managed workers whose parent broker metadata is invalid (INV-3 / FI-12). */
+function createFailClosedTransport(reason: string): BrokerTransport {
+	const rejectUnavailable = () => Promise.reject(new BrokerError("BROKER_UNAVAILABLE", reason));
+	return {
+		connect: rejectUnavailable,
+		request: rejectUnavailable,
+		notify: () => {},
+		onEvent: () => () => {},
+		onDisconnect: () => () => {},
+		close: () => Promise.resolve(),
+	};
+}
+
 export default async function (pi: ExtensionAPI): Promise<void> {
 	const entries: AgyModelEntry[] = [...(loadModelCache() ?? [])];
 	const configPath = realagyConfigPath();
 	let config = loadRealagyConfig(configPath);
 	pi.registerMessageRenderer(AGY_BACKGROUND_MESSAGE, renderBackgroundCard);
-	// Re-resolved by /realagy setup; a missing binary fails the spawn with a
-	// pointer to /realagy setup.
+	// Re-resolved by /realagy setup or /realagy usage; a missing binary fails
+	// the spawn with a pointer to /realagy setup.
 	let bin = resolveAgyBinary() ?? "agy";
-	let bridge: McpServerHandle | null = null;
 	let stopped = false;
+	let coldHintShown = false;
+	let catalogAppliedCount = 0;
 	const shutdownController = new AbortController();
+	const initialClientSessionId = `pi-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+	let piSessionId = initialClientSessionId;
 
 	// Active tools pi leaves out of the model's declarations (a tool's
 	// prepareLoadout, such as codemode's `only` mode), as of the latest request.
@@ -69,9 +109,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const noteDeclaredTools = (context: TranscriptContext): void => {
 		// Only a pi transcript that declares tools carries a loadout. pi's
 		// compaction and branch summaries declare none (and contexts without
-		// pi's system message carry none); updating from them would respawn agy
-		// twice and overwrite the live loadout. codemode's only mode always
-		// keeps itself declared, so a real loadout never declares zero tools.
+		// pi's system message carry none); updating from them would overwrite
+		// the live loadout. codemode's only mode always keeps itself declared,
+		// so a real loadout never declares zero tools.
 		const declared = new Set(getCurrentTools(context.messages).map((tool) => tool.name));
 		if (!getCurrentSystemMessage(context.messages) || declared.size === 0) return;
 		hiddenTools = new Set(pi.getActiveTools().filter((name) => !declared.has(name)));
@@ -83,12 +123,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const piTools = () => bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), catalogOptions());
 	// `parallel` is realagy's batching tool unless pi bridges its own tool of that name.
 	const batchTool = () => !piTools().some((tool) => tool.name === PARALLEL_TOOL_NAME);
-	const bridgedTools = () => {
-		const tools = piTools();
-		return tools.some((tool) => tool.name === PARALLEL_TOOL_NAME) ? tools : [...tools, PARALLEL_TOOL_INFO];
-	};
-	const profileTools = () => [...bridgedTools().map((tool) => tool.name), POLL_TOOL_NAME];
-	const orchestrator = (model?: string) => model === "gemini-pro-orchestrator" || model === "gemini-pro-orchestrator-argon";
+
 	// UI of this runtime, for the live agy panel. pi replaces the runtime on
 	// /new, /resume, /fork, and /reload after session_shutdown, so `stopped`
 	// guards every use.
@@ -102,34 +137,65 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		},
 	});
 
-	const sessionRetention = new SessionRetention({ conversationsDir: defaultConversationsDir(), log: (event, data) => traceUsage(event, { detail: data }) });
-	const driver = new AcpDriver({
-		bin: () => bin,
-		fullMcpOutput: () => config.fullMcpOutput,
-		noAutoCompaction: () => config.noAutoCompaction,
-		mcpServers: () => bridge ? [{
-			name: "pi-bridge",
-			type: "http",
-			url: `http://127.0.0.1:${bridge.port}/mcp`,
-			headers: [{ name: TOKEN_HEADER, value: bridge.token }],
-		}] : [],
-		// Exact per-call usage comes from the server's conversation store;
-		// unmeasured messages are left to pi's own transcript estimate.
+	const traceLog = (event: string, data?: unknown) => traceUsage(event, { detail: data });
+	// Each Pi client (Parent and each Worker separately) owns its own
+	// SessionRetention instance so Worker sessions are not falsely marked shared=1 (C-8).
+	const sessionRetention = new SessionRetention({
+		conversationsDir: defaultConversationsDir(),
+		log: traceLog,
+	});
+
+	const role = resolveBrokerRole();
+	let broker: AgyBroker | null = null;
+	let transport: BrokerTransport;
+
+	if (role.kind === "parent") {
+		broker = new AgyBroker({
+			bin: () => bin,
+			fullMcpOutput: () => config.fullMcpOutput,
+			noAutoCompaction: () => config.noAutoCompaction,
+			agentProfile: () => config.agentProfile,
+			idleShutdownMin: () => config.idleShutdownMin,
+			getInitialTools: () => piTools(),
+			initialModels: entries,
+			conversationsDir: () => defaultConversationsDir(),
+			catalogSessionRetention: new SessionRetention({
+				conversationsDir: defaultConversationsDir(),
+				log: traceLog,
+			}),
+			onCatalogDiscovered: (discovered) => {
+				if (!stopped && discovered.length > 0) {
+					catalogAppliedCount += 1;
+					entries.splice(0, entries.length, ...discovered);
+					saveModelCache(discovered);
+					registerModels();
+				}
+			},
+			log: traceLog,
+		});
+		transport = broker.createInProcessTransport({
+			piSessionId: initialClientSessionId,
+			role: "parent",
+		});
+	} else if (role.kind === "client") {
+		transport = new IpcBrokerTransport({
+			descriptorPath: role.descriptorPath,
+			expectedOwnerPid: role.expectedOwnerPid,
+			piSessionId: initialClientSessionId,
+			role: "worker",
+		});
+	} else {
+		transport = createFailClosedTransport(role.reason);
+	}
+
+	let roundTrips!: ToolRoundTrips;
+	const driver = new BrokerClientDriver({
+		transport,
+		piSessionId: () => piSessionId,
 		conversationsDir: () => defaultConversationsDir(),
 		sessionRetention,
-		systemPrompt: (agent) => toolPolicyPrompt(piTools().map((tool) => tool.name), {
-			profile: agent !== undefined,
-			instructions: config.instructions,
-			helpers: [...(batchTool() ? [PARALLEL_TOOL_NAME] : []), POLL_TOOL_NAME],
-		}),
-		// Every bridged tool (and the poll helper) is marked eager in the
-		// profile; without the bridge, agy's default agent keeps its own tools.
-		// Staleness checks use the pure name; only a spawn installs the file.
-		agentName: (model) => bridge && config.agentProfile ? agentProfile(profileTools(), orchestrator(model)).name : undefined,
-		agent: (model) =>
-			bridge && config.agentProfile ? installAgentProfile(profileTools(), { orchestrator: orchestrator(model) }) : undefined,
-		onNativeTool: (event) => workPanel.update(event),
 		brainDir: () => defaultBrainDir(),
+		onNativeTool: (event) => workPanel.update(event),
 		// Finished background work wakes pi's agent: an idle agent starts a
 		// turn now, a busy one gets the message after its current work.
 		onBackgroundMessages: (items) => {
@@ -139,34 +205,30 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				{ deliverAs: "followUp", triggerTurn: true },
 			);
 		},
-	});
-	const roundTrips = new ToolRoundTrips(driver, {
-		preserveToolSummary: (name) => declaresToolArgument(pi.getAllTools().find((tool) => tool.name === name)?.parameters, "toolSummary"),
-		batchTool,
-	});
-	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
-	const started = await startMcpServer({
-		listTools: () => [
-			...bridgedTools().map((tool) => ({
-				name: tool.name,
-				description: tool.description ?? tool.name,
-				inputSchema: bridgeInputSchema(tool.parameters),
-			})),
-			{
-				name: POLL_TOOL_NAME,
-				description: "Fetch a slow pi tool result using the callId from a STILL RUNNING response.",
-				inputSchema: { type: "object", properties: { callId: { type: "string" } }, required: ["callId"] },
-			},
-		],
+		systemPrompt: (frozenTools) => {
+			const split = classifySessionTools(piTools(), frozenTools);
+			return toolPolicyPrompt(split.direct, {
+				profile: config.agentProfile,
+				instructions: config.instructions,
+				helpers: [
+					...(batchTool() ? [PARALLEL_TOOL_NAME] : []),
+					POLL_TOOL_NAME,
+					...(split.extra.length > 0 ? [PI_CALL_TOOL_NAME] : []),
+				],
+				extraTools: split.extra,
+			});
+		},
 		onToolCall: (callId, name, args, signal) => {
+			const allTools = pi.getAllTools();
 			const active = pi.getActiveTools();
-			const dispatchable = (tool: string) => dispatchablePiTool(pi.getAllTools(), active, tool, catalogOptions());
+			const opts = catalogOptions();
+			const dispatchable = (tool: string) => dispatchablePiTool(allTools, active, tool, opts);
 			if (name === PARALLEL_TOOL_NAME && batchTool()) {
-				const parsed = parseParallelCalls(args, [POLL_TOOL_NAME]);
+				const parsed = parseParallelCalls(args, [POLL_TOOL_NAME, PI_CALL_TOOL_NAME]);
 				if (!parsed.ok) return Promise.resolve(parallelErrorResult(parsed.error));
 				const inactive = parsed.calls.find((call) => !dispatchable(call.name));
 				if (inactive) {
-					const usable = bridgedTools().filter((tool) => active.includes(tool.name)).map((tool) => tool.name);
+					const usable = piTools().filter((tool) => dispatchable(tool.name)).map((tool) => tool.name);
 					return Promise.resolve({
 						content: [{ type: "text" as const, text: `Pi tool ${inactive.name} is not active in pi right now. Active pi tools: ${usable.join(", ") || "none"}.` }],
 						isError: true,
@@ -175,7 +237,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				return roundTrips.onToolCall(callId, name, args, signal);
 			}
 			if (name !== POLL_TOOL_NAME && !dispatchable(name)) {
-				const usable = bridgedTools().filter((tool) => active.includes(tool.name)).map((tool) => tool.name);
+				const usable = piTools().filter((tool) => dispatchable(tool.name)).map((tool) => tool.name);
 				return Promise.resolve({
 					content: [{ type: "text" as const, text: `Pi tool ${name} is not active in pi right now. Active pi tools: ${usable.join(", ") || "none"}.` }],
 					isError: true,
@@ -183,24 +245,64 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			}
 			return roundTrips.onToolCall(callId, name, args, signal);
 		},
+		log: traceLog,
 	});
-	if (!started.ok) throw new Error(`Cannot start pi tool bridge: ${started.reason}`);
-	bridge = started.handle;
+	roundTrips = new ToolRoundTrips(driver, {
+		preserveToolSummary: (name) => declaresToolArgument(pi.getAllTools().find((tool) => tool.name === name)?.parameters, "toolSummary"),
+		batchTool,
+	});
+	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
+	driver.onCatalogUpdated((discovered) => {
+		// Parent persists and registers via broker.onCatalogDiscovered; workers
+		// adopt pushed catalogs in memory without writing models.json redundantly.
+		if (role.kind === "parent") return;
+		if (!stopped && discovered.length > 0) {
+			catalogAppliedCount += 1;
+			entries.splice(0, entries.length, ...discovered);
+			registerModels();
+		}
+	});
 
-	let pendingWarmEntry: WarmSession | null = null;
-	let pendingWarmCanRetire = false;
+	let pendingWarmEntry: { entry: WarmSession; canRetire: boolean } | undefined;
 	const sessions: AcpSessions = {
 		onWarm: (warm, canRetire) => {
-			pendingWarmEntry = warm;
-			pendingWarmCanRetire = canRetire;
+			pendingWarmEntry = { entry: warm, canRetire };
 		},
 	};
 	const meter = new UsageMeter();
-	let ready = false;
+	const extraToolsPrompt = (context: TranscriptContext): string | undefined => {
+		const frozen = driver.frozenTools;
+		if (frozen.length === 0) return undefined;
+		const declared = getCurrentTools(context.messages);
+		if (declared.length === 0) return undefined;
+		const allByName = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
+		const enriched: BridgeToolInfo[] = declared.map((tool) => {
+			const full = allByName.get(tool.name);
+			return full
+				? {
+						...full,
+						description: full.description ?? tool.description,
+						parameters: full.parameters ?? (tool.parameters as object | undefined),
+					}
+				: {
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters as object | undefined,
+					};
+		});
+		const { extra } = classifySessionTools(enriched, frozen);
+		return extraToolsBlock(extra) || undefined;
+	};
 	const streamSimple = createStreamSimple({
-		entries, driver, roundTrips, sessions, meter,
+		entries,
+		driver,
+		roundTrips,
+		sessions,
+		meter,
 		replayBudgetBytes: () => config.noAutoCompaction ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES,
 		inactivityMin: () => config.inactivityMin,
+		piSessionId: () => piSessionId,
+		extraToolsPrompt,
 	});
 	const streamDeclared: typeof streamSimple = (model, context, options) => {
 		noteDeclaredTools(context);
@@ -209,7 +311,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const registerModels = () => {
 		// Sign-in belongs to the agy CLI. Ambient-only auth (no `login`) means pi
 		// never prompts for or stores a key; the provider counts as configured
-		// whenever an agy binary is present.
+		// when running as a broker client or whenever an agy binary is present.
 		pi.registerProvider(createProvider({
 			id: "antigravity",
 			name: "realagy",
@@ -217,7 +319,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			auth: {
 				apiKey: {
 					name: "Antigravity CLI sign-in (see /realagy setup)",
-					resolve: async () => (resolveAgyBinary() ? { auth: {}, source: "agy CLI" } : undefined),
+					resolve: async () => (role.kind === "client" || Boolean(resolveAgyBinary()) ? { auth: {}, source: "agy CLI" } : undefined),
 				},
 			},
 			models: entries.map((entry) => toPiModel(entry, config)),
@@ -227,17 +329,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	registerModels();
 
 	let refresh: Promise<void> | null = null;
-	/** Find agy and load the live catalog. Startup stays quiet on success. */
-	const discover = async (): Promise<{ ok: true; models: number } | { ok: false; missing: boolean; error: string }> => {
-		const status = ensureAgyReady();
-		if (!status.ok) return { ok: false, missing: true, error: status.error };
-		bin = status.bin;
-		ready = true;
+	/** Discover models via the Broker (Parent checks agy locally first; Client uses IPC only). */
+	const discover = async (
+		opts?: { forceRefresh?: boolean; preload?: boolean },
+	): Promise<{ ok: true; models: number } | { ok: false; missing: boolean; error: string }> => {
+		if (role.kind === "parent") {
+			const status = ensureAgyReady();
+			if (!status.ok) return { ok: false, missing: true, error: status.error };
+			bin = status.bin;
+		}
+		const beforeApply = catalogAppliedCount;
 		try {
-			const discovered = entriesFromAcpModels(await driver.listModels(process.cwd()));
-			if (!stopped && discovered.length > 0) {
+			const discovered = opts?.preload && broker
+				? await broker.preloadCatalog()
+				: await driver.listModels({ forceRefresh: opts?.forceRefresh });
+			if (!stopped && discovered.length > 0 && catalogAppliedCount === beforeApply) {
+				catalogAppliedCount += 1;
 				entries.splice(0, entries.length, ...discovered);
-				saveModelCache(discovered);
+				if (role.kind === "parent") saveModelCache(discovered);
 				registerModels();
 			}
 			return { ok: true, models: discovered.length };
@@ -245,8 +354,17 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			return { ok: false, missing: false, error: error instanceof Error ? error.message : String(error) };
 		}
 	};
+
+	// Register explicitly requested Antigravity models before Pi validates --model.
+	if ((role.kind === "parent" || role.kind === "client") && entries.length === 0 && wantsAntigravityOnStartup()) {
+		const initial = await discover({ forceRefresh: false, preload: true });
+		if (!initial.ok) traceLog("catalog-preload-failed", { missing: initial.missing });
+	}
+	// Publish IPC only after the catalog-only generation has released its tools.
+	if (broker) await broker.startIpc();
+
 	const refreshCatalog = async (ctx: { hasUI: boolean; ui: ExtensionUIContext }): Promise<void> => {
-		const result = await discover();
+		const result = await discover({ forceRefresh: false });
 		if (stopped || !ctx.hasUI) return;
 		if (result.ok) {
 			if (result.models === 0 && entries.length === 0) ctx.ui.notify("Antigravity returned no models. Run /realagy refresh to try again.", "warning");
@@ -257,25 +375,33 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			: `Antigravity model discovery failed: ${result.error}. Check the CLI, network, and patch compatibility; run /realagy setup for details.`, "warning");
 	};
 
-	const syncWarmFromSession = (ctx: { sessionManager?: { getBranch?: () => unknown[]; getEntries?: () => unknown[] } }): boolean => {
-		pendingWarmEntry = null;
-		sessions.parked = undefined;
-		const branch = (ctx.sessionManager?.getBranch?.() ?? []) as readonly SessionEntryLike[];
-		const restored = restoreWarmSessions(branch);
-		sessions.warm = restored.warm;
-		// Protect a restored checkpoint as soon as Pi opens its branch, even if
-		// the user does not send the next model request for several days.
-		return !sessions.warm || sessionRetention.acquire(sessions.warm.sessionId);
-	};
-
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		if (ctx.hasUI) ui = ctx.ui;
-		// Do not sweep if we could not protect the restored checkpoint.
-		if (syncWarmFromSession(ctx)) sessionRetention.sweep();
-		if (!refresh && ctx.hasUI && entries.length === 0) ctx.ui.setStatus("realagy-model-discovery", "Antigravity: discovering models…");
-		refresh ??= refreshCatalog(ctx).catch((error: unknown) => {
-			if (!stopped && ctx.hasUI) ctx.ui.notify(`Antigravity setup failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-		}).finally(() => { refresh = null; if (!stopped && ctx.hasUI) ctx.ui.setStatus("realagy-model-discovery", undefined); });
+		piSessionId = ctx.sessionManager.getSessionId();
+		pendingWarmEntry = undefined;
+		sessions.parked = undefined;
+		const branch = ctx.sessionManager.getBranch() as readonly SessionEntryLike[];
+		const warm = event.reason === "fork" ? undefined : restoreWarmSessions(branch, piSessionId).warm;
+		const protectedBranch = !warm || sessionRetention.acquire(warm.sessionId);
+		sessions.warm = protectedBranch ? warm : undefined;
+		if (protectedBranch) sessionRetention.sweep();
+		// Lazy zero-backend policy (INV-2 / DEC-2): never unconditionally spawn agy
+		// on session_start. Only discover when the cache is empty AND Antigravity is
+		// explicitly selected on startup.
+		if (entries.length === 0) {
+			if (ctx.model?.provider === "antigravity" || wantsAntigravityOnStartup()) {
+				if (!refresh && ctx.hasUI) ctx.ui.setStatus("realagy-model-discovery", "Antigravity: discovering models…");
+				refresh ??= refreshCatalog(ctx).catch((error: unknown) => {
+					if (!stopped && ctx.hasUI) ctx.ui.notify(`Antigravity setup failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+				}).finally(() => {
+					refresh = null;
+					if (!stopped && ctx.hasUI) ctx.ui.setStatus("realagy-model-discovery", undefined);
+				});
+			} else if (ctx.hasUI && !coldHintShown && role.kind === "parent" && resolveAgyBinary()) {
+				coldHintShown = true;
+				ctx.ui.notify(COLD_CACHE_HINT, "info");
+			}
+		}
 	});
 	// Active tools before a /tree navigation, to undo the situational tools
 	// pi's restore activates (src/tool-loadout.ts).
@@ -283,12 +409,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	pi.on("session_before_tree", () => {
 		toolsBeforeTree = new Set(pi.getActiveTools());
 	});
-	pi.on("session_tree", (_event, ctx) => {
-		// Rewind/edit invalidates the native cache unconditionally. The next turn
-		// rebuilds from Pi's effective <pi_history> instead of forking agy's DB.
-		if (sessions.warm) (sessions.retirementCandidates ??= new Set()).add(sessions.warm.sessionId);
+	const invalidateBranch = () => {
+		pendingWarmEntry = undefined;
+		if (sessions.warm) {
+			const oldId = sessions.warm.sessionId;
+			(sessions.retirementCandidates ??= new Set()).add(oldId);
+			void driver.releaseSession(oldId).catch(() => undefined);
+		}
 		sessions.warm = undefined;
 		sessions.parked = undefined;
+	};
+	pi.on("session_tree", (_event, ctx) => {
+		invalidateBranch();
 		const before = toolsBeforeTree;
 		toolsBeforeTree = undefined;
 		if (!before) return;
@@ -297,28 +429,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		const extras = new Set(treeRestoreExtras(branch, before, active));
 		if (extras.size > 0) pi.setActiveTools(active.filter((name) => !extras.has(name)));
 	});
-	pi.on("session_compact", () => {
-		pendingWarmEntry = null;
-		sessions.parked = undefined;
-		if (sessions.warm) (sessions.retirementCandidates ??= new Set()).add(sessions.warm.sessionId);
-		sessions.warm = undefined;
-	});
-	pi.on("turn_end", () => {
+	pi.on("session_compact", invalidateBranch);
+	pi.on("turn_end", (event) => {
 		if (!pendingWarmEntry) return;
-		const entry = pendingWarmEntry;
-		const canRetire = pendingWarmCanRetire;
-		pendingWarmCanRetire = false;
-		pendingWarmEntry = null;
+		const { entry, canRetire } = pendingWarmEntry;
+		pendingWarmEntry = undefined;
+		if (event?.message?.role === "assistant" && event.message.stopReason === "error") return;
 		try {
-			pi.appendEntry(WARM_SESSION_ENTRY, entry);
-			if (canRetire) for (const id of sessions.retirementCandidates ?? []) {
+			pi.appendEntry(WARM_SESSION_ENTRY, { ...entry, piSessionId });
+			if (!canRetire || entry.nativeStep === undefined) return;
+			for (const id of sessions.retirementCandidates ?? []) {
 				if (id === entry.sessionId) continue;
 				driver.retireSession(id);
 				sessions.retirementCandidates?.delete(id);
 			}
 		} catch { /* ephemeral or read-only session */ }
 	});
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
 		// The event's context is still valid here: clear the panel before
 		// this runtime lets go of the UI.
 		workPanel.close();
@@ -326,13 +453,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		stopped = true;
 		ui = undefined;
 		shutdownController.abort();
-		pendingWarmEntry = null;
+		pendingWarmEntry = undefined;
 		sessions.parked = undefined;
 		sessions.warm = undefined;
 		roundTrips.failAll("pi session shut down", { includeEscalated: true });
-		void driver.close();
-		if (bridge) void bridge.close();
-		bridge = null;
+		await driver.close().catch(() => undefined);
+		if (broker) await broker.close("session_shutdown").catch(() => undefined);
 	});
 
 	const runWithLoader = async <T>(
@@ -433,31 +559,40 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					return Object.keys(beforeOverrides).length !== Object.keys(afterOverrides).length ||
 						Object.entries(afterOverrides).some(([modelId, limit]) => beforeOverrides[modelId] !== limit);
 				});
-				const changed =
+				const restartAgy =
 					config.noAutoCompaction !== before.noAutoCompaction ||
 					config.fullMcpOutput !== before.fullMcpOutput ||
 					config.agentProfile !== before.agentProfile ||
+					config.idleShutdownMin !== before.idleShutdownMin;
+				const changed =
+					restartAgy ||
 					config.contextWindow !== before.contextWindow ||
 					config.maxOutputTokens !== before.maxOutputTokens ||
 					modelLimitsChanged;
 				if (!changed) return;
-				const restartAgy =
-					config.noAutoCompaction !== before.noAutoCompaction ||
-					config.fullMcpOutput !== before.fullMcpOutput ||
-					config.agentProfile !== before.agentProfile;
-				if (restartAgy && !driver.activeHandle) await driver.restart();
+				let restartNotice: string | undefined;
+				if (restartAgy) {
+					if (broker) {
+						broker.notifyConfigChanged();
+						restartNotice = broker.getStatus().pendingRestart
+							? "Active sessions are running; updated process settings will take effect once they finish."
+							: "Agy will use the updated process settings on its next turn.";
+					} else {
+						restartNotice = "Agy will use the updated process settings on its next turn.";
+					}
+				}
 				if (stopped) return;
 				ctx.ui.notify(
 					[
 						formatConfigSummary(config, configPath),
-						...(restartAgy ? ["Agy will use the updated process settings on its next turn."] : []),
+						...(restartNotice ? [restartNotice] : []),
 					].join("\n"),
 					"info",
 				);
 				return;
 			}
 			if (sub === "setup") {
-				const loaded = await runWithLoader(ctx, "Checking Antigravity CLI…", () => discover());
+				const loaded = await runWithLoader(ctx, "Checking Antigravity CLI…", () => discover({ forceRefresh: true }));
 				if (stopped || loaded.aborted) return;
 				const result = loaded.value;
 				if (result.ok) {
@@ -465,19 +600,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						ctx.ui.notify("Antigravity returned no models. Run /realagy refresh to try again.", "warning");
 						return;
 					}
-					ctx.ui.notify(`Antigravity is ready: ${bin} is signed in and offers ${result.models} models. Pick one with /model.`, "info");
+					ctx.ui.notify(
+						role.kind === "parent"
+							? `Antigravity is ready: ${bin} is signed in and offers ${result.models} models. Pick one with /model.`
+							: `Antigravity is ready via parent broker and offers ${result.models} models. Pick one with /model.`,
+						"info",
+					);
 				} else if (result.missing) {
 					ctx.ui.notify(`Antigravity: ${result.error}.\n\n${MANUAL_SETUP}\n\nThen run /realagy setup again.`, "warning");
+				} else if (role.kind === "parent") {
+					ctx.ui.notify(`Antigravity: ${bin} is installed but not usable: ${result.error}\n\nCheck the CLI, network, and patch compatibility. If authentication is required:\n${SIGN_IN}`, "warning");
 				} else {
-					ctx.ui.notify(`Antigravity: ${bin} is installed but not usable: ${result.error}
-
-Check the CLI, network, and patch compatibility. If authentication is required:
-${SIGN_IN}`, "warning");
+					ctx.ui.notify(`Antigravity broker unavailable: ${result.error}`, "warning");
 				}
 				return;
 			}
 			if (sub === "refresh") {
-				const loaded = await runWithLoader(ctx, "Refreshing Antigravity models…", () => discover());
+				const loaded = await runWithLoader(ctx, "Refreshing Antigravity models…", () => discover({ forceRefresh: true }));
 				if (stopped || loaded.aborted) return;
 				const result = loaded.value;
 				if (!result.ok) ctx.ui.notify(`Antigravity model refresh failed: ${result.error}. Previous models retained.`, "warning");
@@ -489,15 +628,28 @@ ${SIGN_IN}`, "warning");
 				ctx.ui.notify("Usage: /realagy settings | /realagy setup | /realagy refresh | /realagy usage", "info");
 				return;
 			}
-			if (!ready) {
+			const livePid = await driver.getLiveAgyPid().catch(() => null);
+			if (stopped) return;
+			if (livePid === null) {
+				if (role.kind !== "parent") {
+					ctx.ui.notify("Quota requires an active Antigravity session on the parent Pi.", "info");
+					return;
+				}
 				const status = ensureAgyReady();
-				ctx.ui.notify(status.ok ? "Antigravity is still starting; try again shortly." : `Antigravity: ${status.error}. Run /realagy setup for install steps.`, "warning");
-				return;
+				if (!status.ok) {
+					ctx.ui.notify(`Antigravity: ${status.error}. Run /realagy setup for install steps.`, "warning");
+					return;
+				}
+				bin = status.bin;
 			}
 			let quotaError = "";
 			const loaded = await runWithLoader(ctx, "Loading Antigravity plan quota…", async (signal) => {
 				try {
-					meter.setQuota(await fetchCliUsage(bin, { signal, pid: driver.pid }));
+					meter.setQuota(await fetchCliUsage(bin, {
+						signal,
+						pid: livePid ?? undefined,
+						allowCliFallback: role.kind === "parent",
+					}));
 				} catch (error) {
 					if (!signal.aborted) {
 						quotaError = `\n\nQuota unavailable: ${error instanceof Error ? error.message : String(error)}`;

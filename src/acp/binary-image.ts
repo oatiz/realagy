@@ -20,8 +20,12 @@ const MACHO_CPU_ARM64 = 0x0100000c;
 const PE_MEM_EXECUTE = 0x20000000;
 const LC_SEGMENT_64 = 0x19;
 
+function boundedSize(totalSize: number, offset: number, size: number): boolean {
+	return Number.isSafeInteger(offset) && Number.isSafeInteger(size) && offset >= 0 && size >= 0 && offset + size <= totalSize;
+}
+
 function bounded(data: Buffer, offset: number, size: number): boolean {
-	return Number.isSafeInteger(offset) && Number.isSafeInteger(size) && offset >= 0 && size >= 0 && offset + size <= data.length;
+	return boundedSize(data.length, offset, size);
 }
 
 function u64(data: Buffer, offset: number): number {
@@ -30,21 +34,26 @@ function u64(data: Buffer, offset: number): number {
 	return Number(value);
 }
 
-function elfImage(data: Buffer): ExecutableImage {
-	if (data.length < 64 || data[4] !== 2 || data[5] !== 1) {
+function parseElfHeader(header: Buffer, fileSize: number): { arch: BinaryArch; phoff: number; phentsize: number; phnum: number } {
+	if (header.length < 64 || fileSize < 64 || header[4] !== 2 || header[5] !== 1) {
 		throw new Error("Unsupported agy binary: expected a 64-bit little-endian ELF executable.");
 	}
-	const machine = data.readUInt16LE(18);
+	const machine = header.readUInt16LE(18);
 	let arch: BinaryArch;
 	if (machine === ELF_MACHINE_X64) arch = "x64";
 	else if (machine === ELF_MACHINE_ARM64) arch = "arm64";
 	else throw new Error(`Unsupported agy ELF machine: ${machine}.`);
-	const phoff = u64(data, 32);
-	const phentsize = data.readUInt16LE(54);
-	const phnum = data.readUInt16LE(56);
-	if (phentsize < 56 || !bounded(data, phoff, phentsize * phnum)) {
+	const phoff = u64(header, 32);
+	const phentsize = header.readUInt16LE(54);
+	const phnum = header.readUInt16LE(56);
+	if (phentsize < 56 || !boundedSize(fileSize, phoff, phentsize * phnum)) {
 		throw new Error("Invalid agy ELF program header table.");
 	}
+	return { arch, phoff, phentsize, phnum };
+}
+
+function elfImage(data: Buffer): ExecutableImage {
+	const { arch, phoff, phentsize, phnum } = parseElfHeader(data, data.length);
 	const executable: ExecutableRegion[] = [];
 	for (let index = 0; index < phnum; index++) {
 		const header = phoff + index * phentsize;
@@ -58,26 +67,31 @@ function elfImage(data: Buffer): ExecutableImage {
 	return { format: "elf", arch, executable };
 }
 
-function peImage(data: Buffer): ExecutableImage {
-	if (data.length < 0x40) throw new Error("Invalid agy PE header.");
-	const pe = data.readUInt32LE(0x3c);
-	if (!bounded(data, pe, 24) || data.toString("ascii", pe, pe + 4) !== "PE\0\0") {
+function parsePeHeader(header: Buffer, fileSize: number): { arch: BinaryArch; sections: number; optional: number; table: number } {
+	if (header.length < 0x40 || fileSize < 0x40) throw new Error("Invalid agy PE header.");
+	const pe = header.readUInt32LE(0x3c);
+	if (!boundedSize(fileSize, pe, 24) || !bounded(header, pe, 24) || header.toString("ascii", pe, pe + 4) !== "PE\0\0") {
 		throw new Error("Invalid agy PE signature.");
 	}
-	const machine = data.readUInt16LE(pe + 4);
+	const machine = header.readUInt16LE(pe + 4);
 	let arch: BinaryArch;
 	if (machine === PE_MACHINE_X64) arch = "x64";
 	else if (machine === PE_MACHINE_ARM64) arch = "arm64";
 	else throw new Error(`Unsupported agy PE machine: ${machine}.`);
-	const sections = data.readUInt16LE(pe + 6);
-	const optionalSize = data.readUInt16LE(pe + 20);
+	const sections = header.readUInt16LE(pe + 6);
+	const optionalSize = header.readUInt16LE(pe + 20);
 	const optional = pe + 24;
-	if (optionalSize < 32 || !bounded(data, optional, optionalSize) || data.readUInt16LE(optional) !== 0x20b) {
+	if (optionalSize < 32 || !boundedSize(fileSize, optional, optionalSize) || !bounded(header, optional, 2) || header.readUInt16LE(optional) !== 0x20b) {
 		throw new Error("Unsupported agy binary: expected a PE32+ executable.");
 	}
-	const imageBase = u64(data, optional + 24);
 	const table = optional + optionalSize;
-	if (!bounded(data, table, sections * 40)) throw new Error("Invalid agy PE section table.");
+	if (!boundedSize(fileSize, table, sections * 40)) throw new Error("Invalid agy PE section table.");
+	return { arch, sections, optional, table };
+}
+
+function peImage(data: Buffer): ExecutableImage {
+	const { arch, sections, optional, table } = parsePeHeader(data, data.length);
+	const imageBase = u64(data, optional + 24);
 	const executable: ExecutableRegion[] = [];
 	for (let index = 0; index < sections; index++) {
 		const section = table + index * 40;
@@ -95,16 +109,21 @@ function fixedString(data: Buffer, offset: number): string {
 	return data.toString("ascii", offset, offset + 16).replace(/\0.*$/s, "");
 }
 
-function machoImage(data: Buffer): ExecutableImage {
-	if (data.length < 32) throw new Error("Invalid agy Mach-O header.");
-	const cpu = data.readUInt32LE(4);
+function parseMachoHeader(header: Buffer, fileSize: number): { arch: BinaryArch; commands: number } {
+	if (header.length < 32 || fileSize < 32) throw new Error("Invalid agy Mach-O header.");
+	const cpu = header.readUInt32LE(4);
 	let arch: BinaryArch;
 	if (cpu === MACHO_CPU_X64) arch = "x64";
 	else if (cpu === MACHO_CPU_ARM64) arch = "arm64";
 	else throw new Error(`Unsupported agy Mach-O CPU: ${cpu}.`);
-	const commands = data.readUInt32LE(16);
-	const commandBytes = data.readUInt32LE(20);
-	if (!bounded(data, 32, commandBytes)) throw new Error("Invalid agy Mach-O load commands.");
+	const commands = header.readUInt32LE(16);
+	const commandBytes = header.readUInt32LE(20);
+	if (!boundedSize(fileSize, 32, commandBytes)) throw new Error("Invalid agy Mach-O load commands.");
+	return { arch, commands };
+}
+
+function machoImage(data: Buffer): ExecutableImage {
+	const { arch, commands } = parseMachoHeader(data, data.length);
 	const executable: ExecutableRegion[] = [];
 	let cursor = 32;
 	for (let index = 0; index < commands; index++) {
@@ -129,6 +148,24 @@ function machoImage(data: Buffer): ExecutableImage {
 		cursor += size;
 	}
 	return { format: "macho", arch, executable };
+}
+
+/** Inspect only the leading executable header bytes (up to 64 KiB) to classify
+ *  format and architecture without reading the entire binary into memory. */
+export function inspectExecutableHeader(header: Buffer, fileSize: number): { format: BinaryFormat; arch: BinaryArch } {
+	if (!Number.isSafeInteger(fileSize) || fileSize < header.length) {
+		throw new Error("Invalid agy binary size.");
+	}
+	if (header.length >= 4 && header.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) {
+		return { format: "elf", arch: parseElfHeader(header, fileSize).arch };
+	}
+	if (header.length >= 2 && header.toString("ascii", 0, 2) === "MZ") {
+		return { format: "pe", arch: parsePeHeader(header, fileSize).arch };
+	}
+	if (header.length >= 4 && header.readUInt32LE(0) === 0xfeedfacf) {
+		return { format: "macho", arch: parseMachoHeader(header, fileSize).arch };
+	}
+	throw new Error("Unsupported agy binary: expected ELF, PE32+, or 64-bit Mach-O.");
 }
 
 export function inspectExecutable(data: Buffer): ExecutableImage {

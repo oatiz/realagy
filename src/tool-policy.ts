@@ -1,3 +1,6 @@
+import { bridgeInputSchema, UNBRIDGED_TOOLS, type BridgeToolInfo } from "./bridge-catalog.js";
+import { canonicalSchemaHash, PI_CALL_TOOL_NAME, type FrozenToolSummary } from "./broker/protocol.js";
+
 // Tool policy appended to agy's system prompt (session/new, resume, load:
 // `_meta.antigravity.systemPrompt.append`).
 //
@@ -32,6 +35,73 @@ export interface ToolPolicyOptions {
 	/** Tools the bridge itself serves (`parallel`, `bridge_poll_result`):
 	 *  never in pi's transcript, so never in <pi-tools>. */
 	helpers?: readonly string[];
+	/** Active pi tools absent from the frozen MCP catalog or declared with a
+	 *  different schema, invoked through `mcp_pi-bridge_pi_call_tool`. */
+	extraTools?: readonly ExtraToolSpec[];
+}
+
+export interface ExtraToolSpec {
+	readonly name: string;
+	readonly description?: string;
+	readonly inputSchema: Record<string, unknown>;
+}
+
+export interface SessionToolSplit {
+	readonly direct: readonly string[];
+	readonly extra: readonly ExtraToolSpec[];
+}
+
+/** Split a session's active pi tools into direct MCP calls (exact name +
+ *  canonical schema hash match against the broker's frozen catalog) and extra
+ *  tools that must be dispatched through `mcp_pi-bridge_pi_call_tool`. */
+export function classifySessionTools(
+	activeTools: readonly BridgeToolInfo[],
+	frozenTools: readonly FrozenToolSummary[],
+): SessionToolSplit {
+	const frozenMap = new Map<string, string>();
+	for (const entry of frozenTools) {
+		frozenMap.set(entry.name, entry.schemaHash);
+	}
+	const seen = new Set<string>();
+	const direct: string[] = [];
+	const extra: ExtraToolSpec[] = [];
+	for (const tool of activeTools) {
+		if (!tool.name || UNBRIDGED_TOOLS.has(tool.name) || seen.has(tool.name)) continue;
+		seen.add(tool.name);
+		const inputSchema = bridgeInputSchema(tool.parameters);
+		const schemaHash = canonicalSchemaHash(inputSchema);
+		if (frozenMap.get(tool.name) === schemaHash) {
+			direct.push(tool.name);
+		} else {
+			extra.push(
+				tool.description !== undefined
+					? { name: tool.name, description: tool.description, inputSchema }
+					: { name: tool.name, inputSchema },
+			);
+		}
+	}
+	return { direct, extra };
+}
+
+/** Compact, deterministic `<pi-extra-tools>` block for active pi tools that
+ *  cannot be invoked directly by their frozen MCP tool name. */
+export function extraToolsBlock(extraTools: readonly ExtraToolSpec[]): string {
+	if (extraTools.length === 0) return "";
+	const lines: string[] = [
+		"<pi-extra-tools>",
+		`These active pi tools are absent from the frozen MCP catalog or declared with a different parameter schema. Invoke them via mcp_pi-bridge_${PI_CALL_TOOL_NAME}({ name, arguments }) (or authorized parallel/codemode), never directly as mcp_pi-bridge_<name>:`,
+	];
+	for (const tool of extraTools) {
+		const desc = tool.description?.replace(/\s+/g, " ").trim();
+		const schema = JSON.stringify(tool.inputSchema);
+		lines.push(
+			desc
+				? `- ${tool.name}: ${desc} | parameters: ${schema}`
+				: `- ${tool.name} | parameters: ${schema}`,
+		);
+	}
+	lines.push("</pi-extra-tools>");
+	return lines.join("\n");
 }
 
 function helpersRule(helpers: readonly string[]): string[] {
@@ -45,6 +115,7 @@ function helpersRule(helpers: readonly string[]): string[] {
  *  instructions). */
 export function toolPolicyPrompt(toolNames: readonly string[], opts: ToolPolicyOptions = {}): string | undefined {
 	const names = [...new Set(toolNames.filter((name) => name.length > 0))];
+	const extra = opts.extraTools?.length ? [extraToolsBlock(opts.extraTools)] : [];
 	const instructions = opts.instructions?.trim() ? [`<user-instructions>\n${opts.instructions.trim()}\n</user-instructions>`] : [];
 	// The bridge lists its helpers whether or not pi offers tools.
 	const helpers = helpersRule(opts.helpers ?? []);
@@ -72,6 +143,6 @@ export function toolPolicyPrompt(toolNames: readonly string[], opts: ToolPolicyO
 			PLAIN_PATHS_RULE,
 		];
 	}
-	const text = [...policy, ...instructions].join("\n");
+	const text = [...policy, ...extra, ...instructions].join("\n");
 	return text || undefined;
 }

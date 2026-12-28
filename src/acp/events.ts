@@ -15,6 +15,7 @@
 // Token usage arrives in the session/prompt result and as usage_update
 // frames; both are handled by the driver, not here.
 
+import type { TurnOutcome } from "../driver-types.js";
 import { PI_BRIDGE_SERVER } from "../native-tools.js";
 import { FileLinkRewriter } from "../file-links.js";
 import { StreamSanitizer } from "../stream-sanitizer.js";
@@ -215,24 +216,20 @@ export function agyCapacityNotice(response: string): string | undefined {
  *  Verified live: `end_turn`, and `cancelled` after a session/cancel
  *  notification. The schema also enumerates max_tokens / max_turn_requests /
  *  refusal. */
-export function mapStopReason(stopReason: unknown): {
-	status: "OK" | "ERROR";
-	aborted: boolean;
-	error?: string;
-} {
+export function mapStopReason(stopReason: unknown): Pick<TurnOutcome, "status" | "aborted" | "error" | "truncated"> {
 	switch (stopReason) {
 		case "end_turn":
 			return { status: "OK", aborted: false };
 		case "cancelled":
 			return { status: "OK", aborted: true };
 		case "max_tokens":
-			return { status: "OK", aborted: false, error: "ACP: response hit the token cap" };
+			return { status: "OK", aborted: false, truncated: true };
 		case "refusal":
 			return { status: "ERROR", aborted: false, error: "ACP: the model refused the request" };
 		case "max_turn_requests":
 			return { status: "ERROR", aborted: false, error: "ACP: turn exceeded the request limit" };
 		default:
-			return { status: "OK", aborted: false };
+			return { status: "ERROR", aborted: false, error: "ACP: unrecognized stop reason" };
 	}
 }
 

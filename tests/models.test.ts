@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { acpModelSlug } from "../src/acp/driver.js";
-import { entriesFromAcpModels, familyLimits, toAgyEffort, toPiModel } from "../src/models.js";
+import { entriesFromAcpModels, entriesFromRaw, familyLimits, isHiddenAgyModel, toAgyEffort, toPiModel } from "../src/models.js";
 
 const LIVE = [
 	{ modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
@@ -149,4 +149,29 @@ test("unknown families remain exact-slug fixed models and noise is rejected", ()
 		["futuremodel-x-high", undefined],
 	]);
 	assert.equal(toPiModel(entries[0]).reasoning, false);
+});
+
+test("hidden orchestrator models are filtered from raw output and ACP catalogs", () => {
+	assert.equal(isHiddenAgyModel("gemini-pro-orchestrator"), true);
+	assert.equal(isHiddenAgyModel("gemini-pro-orchestrator-argon"), true);
+	assert.equal(isHiddenAgyModel("GEMINI-PRO-ORCHESTRATOR-Next"), true);
+	assert.equal(isHiddenAgyModel("gemini-4-argon-high"), false);
+	assert.equal(isHiddenAgyModel("claude-sonnet-5-5-medium"), false);
+
+	const raw = [
+		"gemini-pro-orchestrator",
+		"gemini-pro-orchestrator-argon",
+		"GEMINI-PRO-ORCHESTRATOR-high",
+		"gemini-4-argon-low",
+		"gemini-4-argon-high",
+	].join("\n");
+	assert.deepEqual(entriesFromRaw(raw).map((entry) => entry.id), ["gemini-4-argon"]);
+
+	const entries = entriesFromAcpModels([
+		{ modelId: "gemini-pro-orchestrator", name: "Gemini Pro Orchestrator" },
+		{ modelId: "gemini-pro-orchestrator-argon", name: "Gemini Pro Orchestrator Argon" },
+		{ modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
+		{ modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+	]);
+	assert.deepEqual(entries.map((entry) => entry.id), ["gemini-4-argon", "claude-sonnet-5-5"]);
 });

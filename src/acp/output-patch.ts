@@ -20,7 +20,7 @@ interface PatchAdapter {
 	suffix: Buffer;
 	branchOffset: number;
 	branchSize: number;
-	matchesBranch(data: Buffer, offset: number): boolean;
+	matchesBranch(data: Buffer, offset: number, regionEnd: number): boolean;
 	patch(data: Buffer, offset: number, vaddr: number, executable: readonly ExecutableRegion[]): number;
 }
 
@@ -79,6 +79,21 @@ const ARM64_ADAPTER: PatchAdapter = {
 	},
 };
 
+// 1.6.4 newOutputTruncationDecoratorWithMode: the byte count now lives in
+// x2. Verify the branch and the complete return of the original tool pair.
+const RETURN_TOOL_164 = Buffer.from("e08747a9fd835ff8fe0747f8c0035fd6", "hex");
+const ARM64_ADAPTER_164: PatchAdapter = {
+	...ARM64_ADAPTER,
+	prefix: Buffer.from("027c40935f0000f1", "hex"), // sxtw x2,w0; cmp x2,#0
+	suffix: Buffer.from("e22300f9e0077cb2", "hex"), // str x2,[sp,#64]; mov x0,#48
+	branchOffset: 8,
+	matchesBranch(data, offset, regionEnd) {
+		const target = offset + 148;
+		return offset % 4 === 0 && data.readUInt32LE(offset) === 0x540004ad && target + RETURN_TOOL_164.length <= regionEnd
+			&& data.subarray(target, target + RETURN_TOOL_164.length).equals(RETURN_TOOL_164);
+	},
+};
+
 export interface OutputPatchResult {
 	data: Buffer;
 	format: ExecutableImage["format"];
@@ -95,9 +110,9 @@ function assertExecutableTarget(target: number, executable: readonly ExecutableR
 	}
 }
 
-function adapterFor(image: ExecutableImage): PatchAdapter {
-	if ((image.format === "elf" || image.format === "pe") && image.arch === "x64") return X64_ADAPTER;
-	if (image.format === "macho" && image.arch === "arm64") return ARM64_ADAPTER;
+function adaptersFor(image: ExecutableImage): PatchAdapter[] {
+	if ((image.format === "elf" || image.format === "pe") && image.arch === "x64") return [X64_ADAPTER];
+	if (image.format === "macho" && image.arch === "arm64") return [ARM64_ADAPTER, ARM64_ADAPTER_164];
 	throw new Error("Cannot derive full-MCP-output agy: supported targets are Windows x64, Linux x64, and macOS arm64; no bytes were written.");
 }
 
@@ -110,7 +125,7 @@ function signatureMatches(data: Buffer, image: ExecutableImage, adapter: PatchAd
 			const offset = data.indexOf(adapter.prefix, from);
 			const suffixAt = offset + adapter.branchOffset + adapter.branchSize;
 			if (offset < 0 || suffixAt + adapter.suffix.length > end) break;
-			if (adapter.matchesBranch(data, offset + adapter.branchOffset)
+			if (adapter.matchesBranch(data, offset + adapter.branchOffset, end)
 				&& data.subarray(suffixAt, suffixAt + adapter.suffix.length).equals(adapter.suffix)) {
 				matches.push({ offset, region });
 				if (matches.length > 1) return matches;
@@ -124,12 +139,11 @@ function signatureMatches(data: Buffer, image: ExecutableImage, adapter: PatchAd
 /** Patch a recognised agy image in memory, preserving the branch target. */
 export function patchAgyOutputTruncation(source: Buffer): OutputPatchResult {
 	const image = inspectExecutable(source);
-	const adapter = adapterFor(image);
-	const matches = signatureMatches(source, image, adapter);
+	const matches = adaptersFor(image).flatMap(adapter => signatureMatches(source, image, adapter).map(hit => ({ ...hit, adapter })));
 	if (matches.length !== 1) {
 		throw new Error(`Cannot derive full-MCP-output agy: expected one output-decorator signature, found ${matches.length}. This agy version needs a verified adapter; no bytes were written.`);
 	}
-	const [{ offset: signatureOffset, region }] = matches;
+	const [{ offset: signatureOffset, region, adapter }] = matches;
 	const offset = signatureOffset + adapter.branchOffset;
 	const vaddr = region.vaddr + offset - region.offset;
 	const data = Buffer.from(source);

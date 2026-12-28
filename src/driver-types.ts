@@ -14,9 +14,14 @@ export interface DriverTurnRequest {
 	mode: "default" | "plan";
 	/** Approve agy's permission requests for its native tools. */
 	skipPermissions: boolean;
+	/** Stable identifier of the owning Pi session, used by the shared-agy broker
+	 *  to bind and isolate concurrent sessions. */
+	piSessionId?: string;
 	/** ACP session to continue: reused when live in the current process,
 	 *  otherwise resumed (or loaded); a lost session falls back to a new one. */
 	conversationId?: string | null;
+	/** A settled checkpoint is reusable only at this exact native step. */
+	expectedStep?: number;
 	prompt: string;
 	/** Image blocks riding with the prompt, as typed ACP content blocks. */
 	images?: Array<{ data: string; mimeType: string }>;
@@ -106,8 +111,10 @@ export type DriverActivity =
 
 export interface TurnOutcome {
 	conversationId?: string;
+	nativeStep?: number;
 	status: "OK" | "ERROR";
 	response: string;
+	truncated?: boolean;
 	error?: string;
 	usage?: AgyUsage;
 	contextUsage?: AgyContextUsage;

@@ -22,6 +22,7 @@ import {
 	formatToolResult,
 	planTurn,
 	toolsKey,
+	toolsSignature,
 	toolsUpdate,
 	UNLOCKED_REPLAY_BUDGET_BYTES,
 	warmAfterTurn,
@@ -144,6 +145,7 @@ export class ToolRoundTrips {
 		}
 		const handle = this.driver.activeHandle;
 		if (!handle) return Promise.reject(new Error("no active Antigravity turn for this pi tool call"));
+		if (signal.aborted) return Promise.reject(new Error("ACP disconnected before the pi tool result arrived"));
 		this.#prunePolls();
 		if (name === PARALLEL_TOOL_NAME && (this.opts.batchTool?.() ?? true)) return this.#parallel(callId, args, signal, handle);
 		const result = this.#park(callId, name, signal, {});
@@ -152,7 +154,6 @@ export class ToolRoundTrips {
 	};
 
 	#park(callId: string, name: string, signal: AbortSignal, options: ParkOptions): Promise<BridgeResult> {
-		if (signal.aborted) return Promise.reject(new Error("ACP disconnected before the pi tool result arrived"));
 		return new Promise<BridgeResult>((resolve, reject) => {
 			const pending: PendingCall = {
 				name,
@@ -195,7 +196,6 @@ export class ToolRoundTrips {
 	#parallel(callId: string, args: Record<string, unknown>, signal: AbortSignal, handle: TurnHandle): Promise<BridgeResult> {
 		const parsed = parseParallelCalls(args, [POLL_TOOL_NAME]);
 		if (!parsed.ok) return Promise.resolve(parallelErrorResult(parsed.error));
-		if (signal.aborted) return Promise.reject(new Error("ACP disconnected before the pi tool result arrived"));
 
 		const innerAbort = new AbortController();
 		const forwardAbort = () => innerAbort.abort();
@@ -235,10 +235,12 @@ export class ToolRoundTrips {
 		return outer;
 	}
 
-	/** Check for an inner batch call with no result, excluding IDs covered by fresh replay. */
-	hasPendingBatchCalls(replayedResultIds?: ReadonlySet<string>): boolean {
-		for (const [id, pending] of this.#pending) {
-			if (pending.batchId !== undefined && !replayedResultIds?.has(id)) return true;
+	/** A buffered sibling batch has not reached Pi yet. Check only batches represented in this reply. */
+	hasPendingBatchCalls(returnedIds?: ReadonlySet<string>): boolean {
+		const batches = returnedIds && new Set(Array.from(returnedIds, (id) => this.#pending.get(id)?.batchId));
+		for (const [id, { batchId }] of this.#pending) {
+			if (batchId === undefined || returnedIds?.has(id)) continue;
+			if (!batches || batches.has(batchId)) return true;
 		}
 		return false;
 	}
@@ -505,14 +507,13 @@ function appendNativeLine(stream: AssistantMessageEventStream, blocks: BlockStat
 	appendThinking(stream, blocks, `${open && !open.endsWith("\n") ? "\n" : ""}${line}\n`);
 }
 
-function finish(stream: AssistantMessageEventStream, blocks: BlockState, reason: "stop" | "error" | "aborted", message?: string): void {
+function finish(stream: AssistantMessageEventStream, blocks: BlockState, reason: "stop" | "length" | "error" | "aborted", message?: string): void {
 	closeText(stream, blocks);
 	closeThinking(stream, blocks);
-	if (reason === "stop") {
-		blocks.partial.stopReason = "stop";
-		stream.push({ type: "done", reason: "stop", message: blocks.partial });
+	blocks.partial.stopReason = reason;
+	if (reason === "stop" || reason === "length") {
+		stream.push({ type: "done", reason, message: blocks.partial });
 	} else {
-		blocks.partial.stopReason = reason;
 		if (message) blocks.partial.errorMessage = message;
 		stream.push({ type: "error", reason, error: blocks.partial });
 	}
@@ -596,7 +597,7 @@ async function consumeTurn(
 	// flushes its sanitizer before settling); only an empty message needs a block.
 	if (blocks.partial.content.length === 0) appendText(stream, blocks, "");
 	onCompleted(outcome, blocks.partial);
-	finish(stream, blocks, "stop");
+	finish(stream, blocks, outcome.truncated ? "length" : "stop");
 }
 
 /** Per-extension ACP session continuity. Only the latest exact-prefix session
@@ -609,15 +610,22 @@ export interface AcpSessions {
 	onWarm?: (warm: WarmSession, canRetire: boolean) => void;
 	/** cwd of the in-flight turn, for continuations that complete it. */
 	turnCwd?: string;
-	/** In-flight toolUse turn whose escalated pi tool is still running. */
-	parked?: { handle: TurnHandle };
+	/** In-flight toolUse turn whose pi tool is running (or escalated), plus the
+	 *  ACP model/effort that turn was configured with. */
+	parked?: { handle: TurnHandle; model?: string; effort?: string };
 }
 
 
-function selectTurnPlan(context: TranscriptContext, cwd: string, sessions: AcpSessions, replayBudgetBytes: number): TurnPlan {
+function selectTurnPlan(
+	context: TranscriptContext,
+	cwd: string,
+	sessions: AcpSessions,
+	replayBudgetBytes: number,
+	extraToolsText?: string,
+): TurnPlan {
 	// Only the current session is a cache candidate. Tree navigation clears it;
 	// older native snapshots are never forked or treated as authoritative.
-	return planTurn(context, cwd, sessions.warm, replayBudgetBytes);
+	return planTurn(context, cwd, sessions.warm, replayBudgetBytes, extraToolsText);
 }
 
 export interface StreamSimpleDeps {
@@ -630,6 +638,11 @@ export interface StreamSimpleDeps {
 	replayBudgetBytes?: () => number;
 	/** Live inactivity guard cap in minutes; 0, the default, disables it. */
 	inactivityMin?: () => number | undefined;
+	/** Stable identifier of the owning Pi session, forwarded in DriverTurnRequest. */
+	piSessionId?: () => string | undefined;
+	/** Extra-tools prompt block (`<pi-extra-tools>...</pi-extra-tools>`) for
+	 *  active pi tools absent from or schema-mismatched with the frozen catalog. */
+	extraToolsPrompt?: (context: TranscriptContext) => string | undefined;
 }
 
 export function createStreamSimple(deps: StreamSimpleDeps) {
@@ -639,45 +652,72 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 		if (settled) sessions.onWarm?.(warm, canRetire);
 	};
 	/** Record a settled turn after completion, or after an abort once agy
-	 *  recorded its prompt. A failed turn leaves no reusable native cache. */
-	const recordWarm = (targetContext: TranscriptContext, outcome: TurnOutcome, final: AssistantMessage): void => {
+	 *  recorded its prompt. Failed turns never publish a new checkpoint. */
+	const recordWarm = (
+		targetContext: TranscriptContext,
+		outcome: TurnOutcome,
+		final: AssistantMessage,
+		extraToolsText?: string,
+	): void => {
 		if (outcome.status !== "OK" || !outcome.conversationId || sessions.turnCwd === undefined) return;
 		if (outcome.aborted && outcome.promptDelivered !== true) return;
-		remember(warmAfterTurn(targetContext, final, outcome.conversationId, sessions.turnCwd), true, !outcome.aborted && !quotaExhaustion(outcome.response) && !agyCapacityNotice(outcome.response));
+		const warm = warmAfterTurn(targetContext, final, outcome.conversationId, sessions.turnCwd, extraToolsText);
+		warm.nativeStep = outcome.nativeStep;
+		remember(warm, true, !outcome.aborted && !quotaExhaustion(outcome.response) && !agyCapacityNotice(outcome.response));
 	};
 	/** At a pi tool call the native session holds the transcript through toolUse;
 	 *  retain that exact prefix in memory if Esc interrupts the running tool. */
-	const recordStep = (targetContext: TranscriptContext, call: Extract<DriverActivity, { type: "bridge_call" }>, assistant: AssistantMessage): void => {
+	const recordStep = (
+		targetContext: TranscriptContext,
+		call: Extract<DriverActivity, { type: "bridge_call" }>,
+		assistant: AssistantMessage,
+		extraToolsText?: string,
+	): void => {
 		if (!call.sessionId || sessions.turnCwd === undefined) return;
-		remember(warmAfterTurn(targetContext, assistant, call.sessionId, sessions.turnCwd), false);
+		remember(warmAfterTurn(targetContext, assistant, call.sessionId, sessions.turnCwd, extraToolsText), false);
 	};
 	return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
 		const blocks: BlockState = { partial: newAssistant(model), textIdx: null, thinkingIdx: null, started: false, usage: {} };
+		let extraToolsText: string | undefined;
 		const onCompleted = (outcome: TurnOutcome, final: AssistantMessage): void => {
-			recordWarm(context, outcome, final);
+			recordWarm(context, outcome, final, extraToolsText);
 		};
+		let activeSpec: { model: string; effort?: string } | undefined;
 		const onToolCall = (handle: TurnHandle, assistant: AssistantMessage, call: Extract<DriverActivity, { type: "bridge_call" }>): void => {
-			recordStep(context, call, assistant);
-			const parked = { handle };
+			recordStep(context, call, assistant, extraToolsText);
+			const parked = { handle, model: activeSpec?.model, effort: activeSpec?.effort };
 			sessions.parked = parked;
 			void handle.outcome.then((outcome) => {
 				if (sessions.parked !== parked) return;
 				sessions.parked = undefined;
-				recordWarm(context, outcome, assistant);
+				recordWarm(context, outcome, assistant, extraToolsText);
 			});
 		};
 		void (async () => {
 			try {
+				extraToolsText = deps.extraToolsPrompt?.(context) || undefined;
 				const results = context.messages.filter((message): message is Extract<Message, { role: "toolResult" }> =>
 					message.role === "toolResult" && deps.roundTrips.isPending(message.toolCallId),
 				);
 				const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+				// Flush a settled tool turn before reading its checkpoint and model.
+				if (results.length > 0 && sessions.parked) await Promise.resolve();
 				const previousSession = sessions.warm?.sessionId;
 				if (previousSession) (sessions.retirementCandidates ??= new Set()).add(previousSession);
 				// The active tools the parked step's session was told about.
 				const parkedTools = sessions.warm?.tools;
 				const entry = deps.entries.find((candidate) => candidate.id === model.id);
+				const targetModel = entry?.full ?? model.id;
+				const targetEffort = entry?.efforts?.length ? toAgyEffort(options?.reasoning, entry.efforts) : undefined;
+				const parkedSpec = sessions.parked;
+				// A tool that switched pi's model or thinking effort (e.g.
+				// exit_plan_mode / enter_plan_mode) cannot reenter the parked
+				// turn, which is still bound to the old ACP model config.
+				const parkedModelChanged =
+					results.length > 0 &&
+					parkedSpec?.model !== undefined &&
+					(parkedSpec.model !== targetModel || parkedSpec.effort !== targetEffort);
 				const budget = deps.replayBudgetBytes?.() ?? UNLOCKED_REPLAY_BUDGET_BYTES;
 				// The next turn respawns agy (a tool call activated a tool the
 				// bridge never declared, so the policy changed): the parked native
@@ -685,28 +725,38 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 				// agy may record them before the cancel below and then see them
 				// again in a resumed session's delta; the cancel fails its calls
 				// (failParkedCalls) and the turn replays fresh.
-				const respawn = results.length > 0 && deps.driver.outdated?.(entry?.full ?? model.id) === true;
-				const plan = respawn ? planTurn(context, cwd, undefined, budget) : selectTurnPlan(context, cwd, sessions, budget);
+				const respawn = results.length > 0 && deps.driver.outdated?.(targetModel) === true;
+				const canReenter = !respawn && !parkedModelChanged;
+				const plan = respawn
+					? planTurn(context, cwd, undefined, budget, extraToolsText)
+					: selectTurnPlan(context, cwd, sessions, budget, extraToolsText);
 				const tools = toolsKey(context);
+				const currentToolsSig = toolsSignature(context, extraToolsText);
+				// Resolving a call removes its batch ID, so validate before either reentry or replay.
+				const incompleteBatch = results.length > 0 && deps.roundTrips.hasPendingBatchCalls(new Set(results.map((result) => result.toolCallId)));
 				// Settle completed Pi calls before cancelling the old model turn.
 				// Otherwise its generic abort handler can reject an already-completed
 				// MCP request before the native continuation consumes its result.
-				if (!respawn) for (const result of results) {
+				const replayingLiveTurn = plan.kind === "fresh" && parkedSpec !== undefined && !options?.signal?.aborted;
+				if (canReenter && !replayingLiveTurn) for (const result of results) {
 					const last = plan.kind === "warm" && result === results.at(-1);
 					const trailing = last ? context.messages.slice(context.messages.lastIndexOf(result) + 1) : [];
 					// A call that changed pi's active tools (pi-lens activation,
 					// web_enable) tells the continuing native turn which it may call.
 					const payload = formatToolResult(result, trailing);
-					const preface = last && parkedTools !== undefined && tools !== parkedTools ? toolsUpdate(tools) : undefined;
+					const preface = last && parkedTools !== undefined && currentToolsSig !== parkedTools
+						? toolsUpdate(tools, extraToolsText)
+						: undefined;
 					deps.roundTrips.resolve(result.toolCallId, payload.text, result.isError, payload.images, preface);
 				}
 				// Exact-prefix reuse can continue the parked native turn. A fresh
 				// replay already contains these tool results, so the old turn is
 				// cancelled below.
-				const active = results.length > 0 && plan.kind === "warm" && !options?.signal?.aborted && !deps.roundTrips.hasPendingBatchCalls()
+				const active = results.length > 0 && canReenter && plan.kind === "warm" && !options?.signal?.aborted && !incompleteBatch
 					? deps.driver.reentry()
 					: null;
 				if (active) {
+					activeSpec = { model: parkedSpec?.model ?? targetModel, effort: parkedSpec?.effort ?? targetEffort };
 					sessions.parked = undefined;
 					await consumeTurn(stream, blocks, active, model, options, onCompleted, onToolCall, deps.meter);
 					return;
@@ -720,53 +770,49 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 					finish(stream, blocks, "aborted", "Operation aborted");
 					return;
 				}
-				// With a respawn, available results stay parked on purpose. Check
-				// for missing IDs, not whether the old ACP calls are still parked.
-				const replayedResultIds = respawn ? new Set(results.map((result) => result.toolCallId)) : undefined;
-				if (results.length > 0 && deps.roundTrips.hasPendingBatchCalls(replayedResultIds)) {
+				if (incompleteBatch) {
 					const reason = "parallel tool results are incomplete; the batch was aborted";
 					deps.roundTrips.failAll(reason, { includeEscalated: true });
 					await deps.driver.cancelActive(reason);
 					finish(stream, blocks, "error", reason);
 					return;
 				}
-				if (results.length > 0 && sessions.parked) {
-					// Flush an already-settled parked handle's outcome handler
-					// before planning the continuation turn.
-					await Promise.resolve();
-				}
-				// A turn still parked on pi tool calls that this context does not
-				// answer is orphaned (pi's loop ended after its toolUse message):
-				// end it now instead of queueing behind it until its timeout. Its
-				// parked handler records the warm snapshot its session reached.
-				await deps.driver.cancelActive("superseded by a new pi turn");
+				// Supersession is not a user Esc. Its outcome must not publish a checkpoint.
 				sessions.parked = undefined;
+				await deps.driver.cancelActive("superseded by a new pi turn");
 
 				traceUsage("plan", plan.kind === "warm"
 					? { kind: plan.kind, sessionId: plan.sessionId, deltaMessages: plan.deltaMessages, delta: plan.input.contextBlock ? "transcript" : "user", parts: plan.input.parts?.length ?? 0 }
 					: { kind: plan.kind, reason: plan.reason, messages: context.messages.length, replayBytes: Buffer.byteLength(plan.input.prompt, "utf8") });
-				sessions.warm = undefined;
+				// A pre-delivery failure may retry from the previous checkpoint. The
+				// driver verifies its native cursor before sending any further delta.
+				if (plan.kind !== "warm" || plan.expectedStep === undefined) sessions.warm = undefined;
 				sessions.turnCwd = cwd;
+				const piSessionId = deps.piSessionId?.();
 				const request: DriverTurnRequest = {
 					cwd,
-					model: entry?.full ?? model.id,
-					effort: entry?.efforts?.length ? toAgyEffort(options?.reasoning, entry.efforts) : undefined,
+					model: targetModel,
+					effort: targetEffort,
 					mode: "default",
 					// agy's permission requests for its native tools are
 					// approved; the tool policy steers the model to pi's tools,
 					// which run under pi's permission policy.
 					skipPermissions: true,
+					...(piSessionId !== undefined ? { piSessionId } : {}),
 					conversationId: plan.kind === "warm" ? plan.sessionId : null,
 					prompt: plan.input.prompt,
 					images: plan.input.images,
 					...(plan.input.contextBlock ? { contextBlock: plan.input.contextBlock } : {}),
 					...(plan.input.parts ? { parts: plan.input.parts } : {}),
-					...(plan.kind === "warm" ? { fallback: plan.fallback } : {}),
+					expectedStep: plan.kind === "warm" ? plan.expectedStep : undefined,
+					get fallback() { return plan.kind === "warm" ? plan.fallback : undefined; },
 					signal: options?.signal,
 					inactivityMin: deps.inactivityMin?.() ?? 0,
 				};
 				const replacement = await options?.onPayload?.(request, model);
-				const handle = await deps.driver.run((replacement === undefined ? request : replacement) as DriverTurnRequest);
+				const sentRequest = (replacement === undefined ? request : replacement) as DriverTurnRequest;
+				activeSpec = { model: sentRequest.model, effort: sentRequest.effort };
+				const handle = await deps.driver.run(sentRequest);
 				await options?.onResponse?.({ status: 200, headers: {} }, model);
 				await consumeTurn(stream, blocks, handle, model, options, onCompleted, onToolCall, deps.meter);
 			} catch (error) {
