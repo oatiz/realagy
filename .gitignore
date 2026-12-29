@@ -6,3 +6,4 @@ coverage/
 formal/trace/generated/
 formal/last-run-results.json
 research/
+/.pi/todos/

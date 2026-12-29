@@ -14,7 +14,7 @@ const agentDir = await vi.hoisted(async () => {
 vi.mock("@earendil-works/pi-coding-agent", () => ({ getAgentDir: () => agentDir }));
 afterAll(() => fs.rmSync(agentDir, { recursive: true, force: true }));
 
-const patches = vi.hoisted(() => ({ fail: false, invalidBinary: false, output: vi.fn(), context: vi.fn() }));
+const patches = vi.hoisted(() => ({ fail: false, invalidBinary: false, output: vi.fn(), context: vi.fn(), verifyPublisher: vi.fn(), budget: vi.fn() }));
 vi.mock("../src/acp/binary-image.js", () => ({
 	inspectExecutableHeader: () => {
 		if (patches.invalidBinary) throw new Error("Unsupported agy binary: expected ELF, PE32+, or 64-bit Mach-O.");
@@ -24,9 +24,12 @@ vi.mock("../src/acp/binary-image.js", () => ({
 		if (patches.invalidBinary) throw new Error("Unsupported agy binary: expected ELF, PE32+, or 64-bit Mach-O.");
 		return { format: "elf", arch: "x64", executable: [] };
 	},
+	verifyMacAgyPublisher: patches.verifyPublisher,
 	signMacOSBinary: vi.fn(),
 }));
-vi.mock("../src/acp/customization-budget-patch.js", () => ({ patchAgyCustomizationBudget: (source: Buffer) => ({ data: Buffer.concat([source, Buffer.from("+budget")]), offset: 0 }) }));
+vi.mock("../src/acp/customization-budget-patch.js", () => ({ patchAgyCustomizationBudget: patches.budget.mockImplementation((source: Buffer) => ({
+	data: Buffer.concat([source, Buffer.from("+budget")]), offset: 0, layout: "legacy",
+})) }));
 vi.mock("../src/acp/context-unlock.js", () => ({ patchAgyContextUnlock: (source: Buffer) => {
 	patches.context(); return { data: Buffer.concat([source, Buffer.from("+context")]), gates: [] };
 } }));
@@ -97,6 +100,27 @@ test("a source replaced between hashing and the cold read cannot poison the orig
 	fs.writeFileSync(f.source, f.data);
 	const recovered = await deriveAgy(f.source, options);
 	assert.equal(fs.readFileSync(recovered, "utf8"), "synthetic agy source+budget+complete-mcp");
+});
+
+test("an unpinned applyTruncation build must pass publisher verification before it can populate the cache", async () => {
+	const f = fixture();
+	const options = { cacheDir: f.cacheDir, fullMcpOutput: false, contextUnlock: false };
+	const budget = { data: Buffer.from("private derivative"), offset: 0, layout: "applyTruncation" };
+	patches.budget.mockReturnValueOnce(budget);
+	patches.verifyPublisher.mockRejectedValueOnce(new Error("unverified publisher"));
+	await assert.rejects(deriveAgy(f.source, options), /unverified publisher/);
+	assert.deepEqual(patches.verifyPublisher.mock.calls[0], [f.data]);
+	assert.equal(fs.existsSync(f.cacheDir), false);
+
+	patches.budget.mockReturnValueOnce(budget);
+	patches.verifyPublisher.mockResolvedValueOnce(undefined);
+	const log = vi.fn();
+	const output = await deriveAgy(f.source, { ...options, log });
+	assert.equal(log.mock.calls[0][1].sourceVerification, "codesign");
+	assert.deepEqual(fs.readFileSync(output), budget.data);
+	assert.deepEqual(fs.readFileSync(f.source), f.data);
+	assert.equal(await deriveAgy(f.source, options), output);
+	assert.equal(patches.verifyPublisher.mock.calls.length, 2);
 });
 
 test("verified legacy caches are not reused after the MCP patch revision", async () => {

@@ -2,6 +2,9 @@
 // instruction bytes are searched; offsets and addresses stay format-specific.
 
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -176,6 +179,31 @@ export function inspectExecutable(data: Buffer): ExecutableImage {
 	else throw new Error("Unsupported agy binary: expected ELF, PE32+, or 64-bit Mach-O.");
 	if (image.executable.length === 0) throw new Error("Invalid agy binary: no executable instruction region.");
 	return image;
+}
+
+// Shared designated requirement from `codesign -d -r-` on the 1.6.4 and 1.6.5 releases.
+const AGY_REQUIREMENT = [
+	'identifier "cli"', "anchor apple generic",
+	"certificate 1[field.1.2.840.113635.100.6.2.6] exists",
+	"certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+	'certificate leaf[subject.OU] = "EQHXZ8M8AV"',
+].join(" and ");
+
+export async function verifyMacAgyPublisher(source: Buffer): Promise<void> {
+	if (process.platform !== "darwin") throw new Error("An unrecognized macOS agy build requires publisher verification on macOS.");
+	// Verify the exact bytes read for derivation, not a path an updater can replace.
+	const dir = await mkdtemp(path.join(os.tmpdir(), "realagy-source-"));
+	try {
+		const snapshot = path.join(dir, "agy");
+		await writeFile(snapshot, source, { flag: "wx", mode: 0o600 });
+		try {
+			await execFileAsync("/usr/bin/codesign", ["--verify", "--strict", `-R=${AGY_REQUIREMENT}`, snapshot]);
+		} catch {
+			throw new Error("Cannot verify the publisher of this macOS agy build. Set AGY_BIN to an official, unmodified agy executable.");
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 }
 
 /** Re-sign a derived Mach-O executable; required on Apple Silicon after code bytes change. */

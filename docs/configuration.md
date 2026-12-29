@@ -67,7 +67,8 @@ Every change in `/realagy settings` is normalized and written atomically to `~/.
 - `/realagy settings` preserves file-only keys (`inactivityMin`, `idleShutdownMin`, `toolCatalog`, `instructions`). Edit them in the file and run `/reload`.
 - Unknown keys in `config.json` are ignored and stripped the next time `/realagy settings` saves the file.
 - When `noAutoCompaction` or `fullMcpOutput` is enabled, realagy must be able to derive and verify the patched `agy` binary for the current platform (Windows x64 PE, Linux x64 ELF, or macOS arm64 Mach-O). If an unsupported architecture or unrecognized binary layout is encountered, startup fails closed rather than running an unverified binary; disable the corresponding toggle only if you intentionally want the stock `agy` behavior.
-- The 1.6.4 adapter has been checked with one macOS arm64 build. Use `AGY_BIN` to select a pinned executable. The source check still applies when both options are off. The Pi model limits describe the model to Pi. They do not enforce a per-request spending or generation cap in agy.
+- Realagy recognizes the tested macOS arm64 builds of agy 1.6.4 and 1.6.5. Other `applyTruncation` builds must match the supported layout and pass macOS publisher verification. Both checks apply even when both options are off. If verification fails, set `AGY_BIN` to an original, supported executable.
+- The Pi model limits describe the model to Pi. They do not enforce a per-request spending or generation cap in agy.
 
 ## Model token limits and overrides
 

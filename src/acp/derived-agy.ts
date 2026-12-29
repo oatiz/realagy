@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { inspectExecutable, inspectExecutableHeader, signMacOSBinary } from "./binary-image.js";
+import { inspectExecutable, inspectExecutableHeader, signMacOSBinary, verifyMacAgyPublisher } from "./binary-image.js";
 import { patchAgyContextUnlock } from "./context-unlock.js";
 import { patchAgyCustomizationBudget } from "./customization-budget-patch.js";
 import { patchAgyMcpOutput } from "./output-patch.js";
@@ -14,9 +14,13 @@ import { patchAgyMcpOutput } from "./output-patch.js";
 const CACHE_DIR = path.join(getAgentDir(), "realagy", "derived-bin");
 const CONTEXT_PATCH = "context-unlock";
 const OUTPUT_PATCH = "full-mcp-output";
+const VERIFIED_MAC_ARM64 = new Map([
+	["13582618a5470511c1fdecfb77f725757076785defb807e6803a06413e43f926", "1.6.4"],
+	["23261008e761db731c5537785fbd0352fa2b90bef97f63668d7b37a6f9d63b3b", "1.6.5"],
+]);
 // Bump when patch logic changes: an agy source hash alone cannot invalidate
 // a verified but obsolete derivative produced by an earlier realagy version.
-export const AGY_PATCH_REVISION = "v3";
+export const AGY_PATCH_REVISION = "v4";
 export interface DeriveAgyOptions {
 	/** Apply the full-MCP-output patch; failure to apply it is an error. */
 	fullMcpOutput: boolean;
@@ -135,10 +139,14 @@ async function derive(sourcePath: string, options: DeriveAgyOptions, cacheDir: s
 			throw new Error("Source agy changed during preparation. Wait for the installation to finish and retry.");
 		}
 		const image = inspectExecutable(source);
-		// Any patch that does not apply aborts derivation; nothing is written.
 		const budget = patchAgyCustomizationBudget(source);
-		let data: Buffer = budget.data;
 		const details: Record<string, unknown> = { customizationBudget: budget.offset };
+		if (budget.layout === "applyTruncation") {
+			const version = VERIFIED_MAC_ARM64.get(sourceHash);
+			if (!version) await verifyMacAgyPublisher(source);
+			details.sourceVerification = version ? `sha256:${version}` : "codesign";
+		}
+		let data: Buffer = budget.data;
 		if (contextUnlock) {
 			const patched = patchAgyContextUnlock(data);
 			data = patched.data;

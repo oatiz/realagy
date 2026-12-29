@@ -36,6 +36,16 @@ Protocol tests run against `tests/helpers/fake-acp-server.mjs` instead of agy. I
 | prompt text containing `[invalid]` | agy's `⚠ Model produced invalid output.` retry notice as a message chunk |
 | prompt text containing `[exit]` | The server writes a stderr line and exits with code 3 mid-prompt |
 
+## Check a local agy build
+
+To check the budget layout against an installed executable without starting agy, run:
+
+```sh
+REALAGY_BUDGET_FIXTURES="$HOME/.local/bin/agy-1.6.5" bun run test tests/customization-budget-patch.test.ts
+```
+
+Use comma-separated paths to compare builds. This test checks the layout in memory, not the publisher, optional patches, or ACP startup. On a cache miss, the `agy-derived` usage trace records `sourceVerification` for `applyTruncation` builds. A value of `sha256:<version>` identifies a known build. `codesign` means macOS verified the publisher.
+
 ## Compare two archived agy checks
 
 `bun run check` and `bun run check:all` run the diagnostic tests with temporary local fixtures. They do not need an agy installation or a research archive. These tests check the diagnostic, not the installed CLI.

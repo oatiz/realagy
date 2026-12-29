@@ -15,7 +15,7 @@ vi.mock("../src/acp/go-symbols.js", () => ({
 		["serializers.DefaultSerializer.stepToMessage", { entryOff: 0x700, size: 48 }],
 	]),
 }));
-import { inspectExecutableHeader } from "../src/acp/binary-image.js";
+import { inspectExecutableHeader, verifyMacAgyPublisher } from "../src/acp/binary-image.js";
 import { AGY_PATCH_REVISION, deriveAgy } from "../src/acp/derived-agy.js";
 import { patchAgyMcpOutput } from "../src/acp/output-patch.js";
 const selectors = JSON.parse(fs.readFileSync(new URL("./fixtures/mcp-limit-selectors-1.5.9.json", import.meta.url), "utf8")) as Array<{ platform: string; kind: string; native: string }>;
@@ -131,6 +131,10 @@ test("a patch that does not apply is an error and writes nothing", async () => {
 	const c = setup(Buffer.from("#!/bin/sh\n"));
 	await assert.rejects(deriveAgy(c.sourcePath, { fullMcpOutput: false, cacheDir: c.cacheDir }));
 	assert.equal(fs.existsSync(c.cacheDir), false);
+});
+
+test.skipIf(process.platform !== "darwin")("a signed macOS utility is not an agy release", async () => {
+	await assert.rejects(verifyMacAgyPublisher(fs.readFileSync("/usr/bin/true")), /Cannot verify the publisher/);
 });
 
 test("inspectExecutableHeader validates ELF, PE32+, and Mach-O headers against fileSize", () => {

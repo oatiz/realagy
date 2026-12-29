@@ -26,7 +26,9 @@ Under `~/.pi/agent/realagy/derived-bin/`, each absolute source path and pair of 
 
 `src/acp/customization-budget-patch.ts` raises agy 1.5.9's non-rules customization budget from 20,000 to 200,000 tokens even when both optional patches are off. This reduces the risk that agy silently drops MCP declarations from large catalogs. It can increase input costs and does not guarantee that every catalog fits. The rules budget stays unchanged.
 
-The macOS arm64 agy 1.6.4 adapter checks the source fingerprint and the renamed budget selector first. It keeps the native window selection, selects the local no-compaction exits for automatic checkpoints and mechanical trimming, and handles both tool serialization layouts. A different build needs fresh verification. Startup and catalog checks do not establish the model's usable context or the amount of tool output it receives.
+For macOS arm64 builds with `applyTruncation`, realagy checks the function size, budget selector, surrounding instructions, and three call targets. It resolves each call against its Go symbol because a new build can move the callee without changing the budget logic.
+
+The source must also match a verified 1.6.4 or 1.6.5 SHA-256 digest or pass the publisher check. For a different digest, realagy runs `/usr/bin/codesign` on a private snapshot of the original bytes. It checks the signature, Apple Developer ID chain, team, and `cli` identifier before publishing a derivative. The optional context and tool output checks still run independently. Successful startup does not establish how much context or tool output the model receives.
 
 Pi validates an explicit Antigravity model before its tool API is ready. If the model cache is empty, the Parent loads the catalog before publishing IPC. The Broker stops this discovery process and closes its endpoints before a client can attach. The first user turn starts a new process with the runtime tool set. A warm cache skips the discovery process. Workers still obtain the catalog through their Parent.
 

@@ -4,6 +4,7 @@
 // Authentication, client identity, telemetry, signing, and session code are not
 // targets. Unknown function or instruction layouts fail closed.
 
+import { decodeBlTarget } from "./arm64.js";
 import type { BinaryArch, BinaryFormat } from "./binary-image.js";
 import { buildGoFunctions, findGoText, type GoFunctions } from "./go-symbols.js";
 
@@ -67,13 +68,6 @@ function encodeB(pc: number, target: number, link = false): number {
 	const delta = target - pc;
 	if (delta % 4 !== 0 || delta < -(1 << 27) || delta >= 1 << 27) fail("branch target out of range");
 	return ((link ? 0x94000000 : 0x14000000) | ((delta >> 2) & 0x03ffffff)) >>> 0;
-}
-
-function decodeBlTarget(pc: number, instruction: number): number | undefined {
-	if (((instruction & 0xfc000000) >>> 0) !== 0x94000000) return undefined;
-	let immediate = instruction & 0x03ffffff;
-	if (immediate & 0x02000000) immediate -= 0x04000000;
-	return pc + immediate * 4;
 }
 
 function decodeImm19(instruction: number): number {
