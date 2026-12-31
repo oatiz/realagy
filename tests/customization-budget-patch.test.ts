@@ -46,4 +46,4 @@ test.skipIf(!process.env.REALAGY_BUDGET_FIXTURES)("optional official binaries ac
 		assert.deepEqual(patchAgyCustomizationBudget(patched.data).data, patched.data);
 		assert.deepEqual(fs.readFileSync(file), original);
 	}
-});
+}, 30_000);

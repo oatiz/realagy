@@ -12,6 +12,7 @@ import {
 	writeBrokerDescriptor,
 } from "../src/broker/discovery.js";
 import {
+	BROKER_PROTOCOL_VERSION,
 	BrokerError,
 	isBrokerError,
 	type BrokerDescriptor,
@@ -338,7 +339,7 @@ test("IPC server enforces maxFrameBytes by disconnecting only the offending clie
 	offender.write(
 		`${JSON.stringify({
 			type: "hello",
-			protocolVersion: 1,
+			protocolVersion: BROKER_PROTOCOL_VERSION,
 			token: env.descriptor.token,
 			clientPid: process.pid,
 			piSessionId: "pi-offender",
@@ -389,7 +390,7 @@ test("IPC framing preserves multi-byte UTF-8 split across chunks", async () => {
 	raw.write(
 		`${JSON.stringify({
 			type: "hello",
-			protocolVersion: 1,
+			protocolVersion: BROKER_PROTOCOL_VERSION,
 			token: env.descriptor.token,
 			clientPid: process.pid,
 			piSessionId: "pi-utf8",

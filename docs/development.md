@@ -10,7 +10,7 @@ bun run check     # full project typecheck and test suite
 bun run build     # TypeScript typecheck
 bun run test      # run Vitest
 bun run upgrade:check  # only the offline upgrade diagnostic tests
-bun run formal:check  # fast TLA+ model checks, 21 mutation falsifications, and everystate conform traces
+bun run formal:check  # fast TLA+ model checks, 23 mutation falsifications, and everystate conform traces
 bun run formal:full   # full exhaustive TLA+ suite including the 5.9M-state monolithic broker model
 bun run check:all     # build + unit tests + fast formal verification
 bun run smoke:pi  # load the extension through pi's real loader and list the models

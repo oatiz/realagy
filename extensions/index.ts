@@ -8,6 +8,9 @@ import crypto from "node:crypto";
 import { createProvider, getCurrentSystemMessage, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { backgroundMessageText, defaultBrainDir } from "../src/acp/background.js";
+import { ContextReport } from "../src/acp/context-monitor.js";
+import type { FallbackFailure, PatchFailureStage, PatchReport, PatchSnapshot } from "../src/acp/patch-report.js";
+import { formatPatchDetails, formatPatchNotice, startedBuild } from "../src/acp/patch-summary.js";
 import { SessionRetention } from "../src/acp/session-retention.js";
 import { ensureAgyReady, MANUAL_SETUP, resolveAgyBinary } from "../src/acp/setup.js";
 import { defaultConversationsDir } from "../src/acp/step-usage.js";
@@ -36,9 +39,7 @@ import {
 import { treeRestoreExtras, type LoadoutEntry } from "../src/tool-loadout.js";
 import { classifySessionTools, extraToolsBlock, toolPolicyPrompt } from "../src/tool-policy.js";
 import {
-	LOCKED_REPLAY_BUDGET_BYTES,
 	restoreWarmSessions,
-	UNLOCKED_REPLAY_BUDGET_BYTES,
 	WARM_SESSION_ENTRY,
 	type SessionEntryLike,
 	type WarmSession,
@@ -137,7 +138,38 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		},
 	});
 
-	const traceLog = (event: string, data?: unknown) => traceUsage(event, { detail: data });
+	let startup: PatchSnapshot | undefined;
+	let lastProblem: string | undefined;
+	const showStartup = () => {
+		if (stopped || !ui || !startup?.outcome) return;
+		const { report, outcome } = startup;
+		if (outcome.kind === "installed") {
+			if (lastProblem) ui.notify(formatPatchNotice(startup), "info");
+			lastProblem = undefined;
+			return;
+		}
+		const key = JSON.stringify([report.sourceSha256, report.failedStep, report.failedCheck, outcome]);
+		if (lastProblem === key) return;
+		lastProblem = key;
+		ui.notify(formatPatchNotice(startup), outcome.kind === "fallback" ? "warning" : "error");
+	};
+	const traceLog = (event: string, data?: unknown) => {
+		traceUsage(event, { detail: data });
+		if (stopped || !data || typeof data !== "object") return;
+		if (event === "agy-patch-report") {
+			startup = { report: data as PatchReport };
+			return;
+		}
+		if (!startup || (event !== "agy-started" && event !== "agy-fallback" && event !== "agy-fallback-failed")) return;
+		const { sourceSha256, version, stage, stableSourceSha256, failure } = data as {
+			sourceSha256: string; version?: string; stage: PatchFailureStage; stableSourceSha256?: string; failure: FallbackFailure;
+		};
+		if (startup.report.sourceSha256 !== sourceSha256) return;
+		if (event === "agy-started") startup.outcome = { kind: "installed", version };
+		else if (event === "agy-fallback") startup.outcome = { kind: "fallback", stage, version, stableSourceSha256 };
+		else startup.outcome = { kind: "failed", stage, failure, version, stableSourceSha256 };
+		showStartup();
+	};
 	// Each Pi client (Parent and each Worker separately) owns its own
 	// SessionRetention instance so Worker sessions are not falsely marked shared=1 (C-8).
 	const sessionRetention = new SessionRetention({
@@ -146,6 +178,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	});
 
 	const role = resolveBrokerRole();
+	const contextReport = new ContextReport();
 	let broker: AgyBroker | null = null;
 	let transport: BrokerTransport;
 
@@ -157,6 +190,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			agentProfile: () => config.agentProfile,
 			idleShutdownMin: () => config.idleShutdownMin,
 			getInitialTools: () => piTools(),
+			onContextSample: (sample) => contextReport.add(sample),
 			initialModels: entries,
 			conversationsDir: () => defaultConversationsDir(),
 			catalogSessionRetention: new SessionRetention({
@@ -299,7 +333,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		roundTrips,
 		sessions,
 		meter,
-		replayBudgetBytes: () => config.noAutoCompaction ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES,
+		contextMode: () => config.noAutoCompaction ? "pi" : "native",
 		inactivityMin: () => config.inactivityMin,
 		piSessionId: () => piSessionId,
 		extraToolsPrompt,
@@ -332,13 +366,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	/** Discover models via the Broker (Parent checks agy locally first; Client uses IPC only). */
 	const discover = async (
 		opts?: { forceRefresh?: boolean; preload?: boolean },
-	): Promise<{ ok: true; models: number } | { ok: false; missing: boolean; error: string }> => {
+	): Promise<{ ok: true; models: number } | { ok: false; missing: boolean; error: string; startupFailure?: "shown" | "repeat" }> => {
 		if (role.kind === "parent") {
 			const status = ensureAgyReady();
 			if (!status.ok) return { ok: false, missing: true, error: status.error };
 			bin = status.bin;
 		}
 		const beforeApply = catalogAppliedCount;
+		const beforeStartup = startup, beforeProblem = lastProblem;
 		try {
 			const discovered = opts?.preload && broker
 				? await broker.preloadCatalog()
@@ -351,6 +386,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			}
 			return { ok: true, models: discovered.length };
 		} catch (error) {
+			if (startup !== beforeStartup && startup?.outcome?.kind === "failed") {
+				return { ok: false, missing: false, error: formatPatchNotice(startup), startupFailure: beforeProblem === lastProblem ? "repeat" : "shown" };
+			}
 			return { ok: false, missing: false, error: error instanceof Error ? error.message : String(error) };
 		}
 	};
@@ -370,6 +408,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (result.models === 0 && entries.length === 0) ctx.ui.notify("Antigravity returned no models. Run /realagy refresh to try again.", "warning");
 			return;
 		}
+		if (result.startupFailure) return;
 		ctx.ui.notify(result.missing
 			? `Antigravity: ${result.error}. Run /realagy setup for install steps.`
 			: `Antigravity model discovery failed: ${result.error}. Check the CLI, network, and patch compatibility; run /realagy setup for details.`, "warning");
@@ -377,6 +416,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.hasUI) ui = ctx.ui;
+		showStartup();
 		piSessionId = ctx.sessionManager.getSessionId();
 		pendingWarmEntry = undefined;
 		sessions.parked = undefined;
@@ -508,13 +548,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	};
 
 	pi.registerCommand("realagy", {
-		description: "Antigravity: /realagy settings, /realagy setup, /realagy refresh, or /realagy usage",
+		description: "Antigravity: /realagy settings, /realagy setup, /realagy refresh, /realagy usage, /realagy context, or /realagy patches",
 		getArgumentCompletions: (prefix) => {
 			const items = [
 				{ value: "settings", label: "settings", description: "Configure compaction bypass, agent profile, Pi token limits, and context release" },
 				{ value: "setup", label: "setup", description: "Check agy and show how to install it or sign in" },
 				{ value: "refresh", label: "refresh", description: "Refresh the Antigravity model catalog" },
 				{ value: "usage", label: "usage", description: "Cache hits and plan quota" },
+				{ value: "context", label: "context", description: "Local context observations by agy version, no model request" },
+				{ value: "patches", label: "patches", description: "Show the last local CLI patch check without starting agy" },
 			];
 			const matches = items.filter((item) => item.value.startsWith(prefix.trim()));
 			return matches.length > 0 ? matches : null;
@@ -522,9 +564,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		handler: async (args, ctx) => {
 			let sub = args.trim();
 			if (!sub && ctx.hasUI && typeof ctx.ui.select === "function") {
-				const selected = await ctx.ui.select("Antigravity", ["Settings", "Usage", "Setup"]);
+				const selected = await ctx.ui.select("Antigravity", ["Settings", "Usage", "Context", "Patches", "Setup"]);
 				if (stopped || selected === undefined) return;
 				sub = selected.toLowerCase();
+			}
+			if (sub === "context") {
+				ctx.ui.notify(role.kind === "parent" ? contextReport.format() : "Run /realagy context in the parent Pi to see shared backend observations.", "info");
+				return;
+			}
+			if (sub === "patches") {
+				if (role.kind !== "parent") {
+					ctx.ui.notify("Run /realagy patches in the parent Pi to see the shared backend report.", "info");
+				} else {
+					ctx.ui.notify(formatPatchDetails(startup), "info");
+				}
+				return;
 			}
 			if (sub === "settings") {
 				const before = { ...config };
@@ -602,10 +656,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					}
 					ctx.ui.notify(
 						role.kind === "parent"
-							? `Antigravity is ready: ${bin} is signed in and offers ${result.models} models. Pick one with /model.`
+							? `Antigravity is ready: ${startedBuild(startup) ?? bin} is signed in and offers ${result.models} models. Pick one with /model.`
 							: `Antigravity is ready via parent broker and offers ${result.models} models. Pick one with /model.`,
 						"info",
 					);
+				} else if (result.startupFailure) {
+					if (result.startupFailure === "repeat") ctx.ui.notify(result.error, "error");
 				} else if (result.missing) {
 					ctx.ui.notify(`Antigravity: ${result.error}.\n\n${MANUAL_SETUP}\n\nThen run /realagy setup again.`, "warning");
 				} else if (role.kind === "parent") {
@@ -619,13 +675,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				const loaded = await runWithLoader(ctx, "Refreshing Antigravity models…", () => discover({ forceRefresh: true }));
 				if (stopped || loaded.aborted) return;
 				const result = loaded.value;
-				if (!result.ok) ctx.ui.notify(`Antigravity model refresh failed: ${result.error}. Previous models retained.`, "warning");
+				if (!result.ok && result.startupFailure) {
+					if (result.startupFailure === "repeat") ctx.ui.notify(result.error, "error");
+				} else if (!result.ok) ctx.ui.notify(`Antigravity model refresh failed: ${result.error}. Previous models retained.`, "warning");
 				else if (result.models === 0) ctx.ui.notify("Antigravity returned no models. Previous models retained.", "warning");
 				else ctx.ui.notify(`Antigravity model catalog refreshed: ${result.models} models. Pick one with /model.`, "info");
 				return;
 			}
 			if (sub !== "usage") {
-				ctx.ui.notify("Usage: /realagy settings | /realagy setup | /realagy refresh | /realagy usage", "info");
+				ctx.ui.notify("Usage: /realagy settings | /realagy setup | /realagy refresh | /realagy usage | /realagy context | /realagy patches", "info");
 				return;
 			}
 			const livePid = await driver.getLiveAgyPid().catch(() => null);

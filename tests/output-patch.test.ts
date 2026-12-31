@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { patchAgyOutputTruncation } from "../src/acp/output-patch.js";
+import { machoArm64Binary } from "./fixtures/arm64-go.js";
+
+const decorator = "tooldecorators.newOutputTruncationDecoratorWithMode.func1";
 
 const SIGNATURE_OFFSET = 0x1100;
 const SEGMENT_OFFSET = 0x1000;
@@ -53,20 +56,7 @@ function peFixture(): Buffer {
 }
 
 function machoFixture(): Buffer {
-	const data = Buffer.alloc(0x400);
-	data.writeUInt32LE(0xfeedfacf, 0);
-	data.writeUInt32LE(0x0100000c, 4); // CPU_TYPE_ARM64
-	data.writeUInt32LE(1, 16);
-	data.writeUInt32LE(152, 20);
-	data.writeUInt32LE(0x19, 32); // LC_SEGMENT_64
-	data.writeUInt32LE(152, 36);
-	data.write("__TEXT", 40);
-	data.writeUInt32LE(1, 96); // one section
-	data.write("__text", 104);
-	data.write("__TEXT", 120);
-	data.writeBigUInt64LE(0x100001000n, 136);
-	data.writeBigUInt64LE(0x200n, 144);
-	data.writeUInt32LE(0x200, 152);
+	const data = machoArm64Binary([{ name: decorator, entryOff: 0, size: 448 }]);
 	data.set(Buffer.from([
 		0x3f, 0x00, 0x00, 0xf1, // cmp x1, #0
 		0xed, 0x02, 0x00, 0x54, // b.le +0x5c
@@ -126,7 +116,7 @@ test("1.6.4 arm64 decorator returns the original tool and rejects a different re
 	const entry = 0x200;
 	const branch = entry + 240;
 	const originalTool = entry + 388;
-	source.fill(0, entry);
+	source.fill(0, entry, entry + 16);
 	source.set(Buffer.from("027c40935f0000f1ad040054e22300f9e0077cb2", "hex"), branch - 8);
 	source.set(Buffer.from("e08747a9fd835ff8fe0747f8c0035fd6", "hex"), originalTool);
 	const before = Buffer.from(source);
@@ -143,6 +133,32 @@ test("1.6.4 arm64 decorator returns the original tool and rejects a different re
 	}
 	source.set(machoFixture().subarray(entry, entry + 16), entry);
 	assert.throws(() => patchAgyOutputTruncation(source), /found 2/);
+});
+
+test("a relocated arm64 decorator must still return the original tool inside the same function", () => {
+	const entry = 0x200, branch = entry + 240;
+	const fixture = (delta: number, name = decorator) => {
+		const bytes = machoArm64Binary([{ name, entryOff: 0, size: 448 }]);
+		bytes.set(Buffer.from("027c40935f0000f1ad040054e22300f9e0077cb2", "hex"), branch - 8);
+		bytes.writeUInt32LE(0x5400000d | (((delta / 4) & 0x7ffff) << 5), branch);
+		bytes.set(Buffer.from("e08747a9fd835ff8fe0747f8c0035fd6", "hex"), branch + delta);
+		return bytes;
+	};
+	for (const delta of [132, 168]) {
+		const input = fixture(delta), before = Buffer.from(input);
+		const patched = patchAgyOutputTruncation(input);
+		assert.equal(patched.target, 0x100001000 + branch - entry + delta);
+		assert.equal(patched.data.readUInt32LE(branch), 0x14000000 | (delta / 4));
+		assert.deepEqual(input, before);
+		assert(changedOffsets(input, patched.data).every(i => i >= branch && i < branch + 4));
+	}
+	for (const delta of [-64, 196, 224]) {
+		assert.throws(() => patchAgyOutputTruncation(fixture(delta)), /decorator/);
+	}
+	const reversed = fixture(168);
+	reversed[branch] ^= 1;
+	assert.throws(() => patchAgyOutputTruncation(reversed), /decorator/);
+	assert.throws(() => patchAgyOutputTruncation(fixture(168, "another.function")), /decorator/);
 });
 
 test("unverified architecture and format combinations are rejected", () => {

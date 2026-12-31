@@ -20,7 +20,11 @@ With `noAutoCompaction: true`, the Broker starts a loopback Cloud Code reverse p
 
 `src/acp/derived-agy.ts` verifies cache hits with bounded memory. It inspects up to 64 KiB of header data and streams SHA-256 checks in 1 MiB chunks. On a cache miss it checks the bytes read for derivation against the source hash before applying any changes. A mismatch stops startup. The cache key includes the source hash, patch switches, and `AGY_PATCH_REVISION`.
 
-Under `~/.pi/agent/realagy/derived-bin/`, each absolute source path and pair of switches gets its own directory. Selecting another installation or switch combination cannot prune a file that another parent is about to launch. This can retain more than one executable. A caller supplying `cacheDir` must provide a private slot. Existing flat caches are not reused or removed by the new default layout.
+`src/acp/agy-backend.ts` uses the real ACP `initialize` request to check a candidate. There is no second probe process. The Broker does not publish the connection to waiting callers until initialization succeeds. If a candidate fails initialization, its process must exit before another starts. A failed attempt cannot close the generation's MCP server or broadcast a backend exit to clients. Shutdown prevents new attempts.
+
+`startVerifiedAgy` scopes each directory under `~/.pi/agent/realagy/derived-bin/` to the absolute installation path, host platform and architecture, patch revision, and patch selection. The installation path stays fixed when a Homebrew wrapper selects a new native target. A live ACP v1 handshake permits atomic replacement of `stable.json`. An unchanged record requires no write. The cache keeps older executables because another Pi process may be about to spawn one.
+
+If the layout or handshake fails, Realagy can try one different source hash from the same slot. It reconstructs the filename from validated metadata and verifies the executable against the recorded digest and sidecar. A missing or invalid fallback leaves the original error visible. No worker starts its own backend, no settings change, and no session or prompt is retried by this mechanism. Authentication, signing, publisher verification, and source read errors remain terminal.
 
 `noAutoCompaction` enables the context-window and input unlocks (`src/acp/context-unlock.ts`). `fullMcpOutput` removes the output preview and MCP serialization limits (`src/acp/output-patch.ts` and `src/acp/mcp-serialization-patch.ts`). Unknown layouts fail closed. Realagy signs macOS derivatives locally after patching.
 
@@ -62,7 +66,7 @@ ACP thinking and sanitized answer chunks become Pi `thinking_delta` and `text_de
 
 ## Tools
 
-With `fullMcpOutput: true`, the derived agy bypasses both the common tool-output decorator and the native model-input serializers' MCP limits, so ordinary MCP results and the JSON aggregate returned by `parallel` avoid both preview and per-step truncation. On agy 1.5.9 the decorator-only patch still left a 48 KiB serialization cap; selectors for official Windows/Linux x64 and macOS arm64 binaries are captured in `tests/fixtures/mcp-limit-selectors-1.5.9.json`, with per-type instruction-execution regression tests. Unknown layouts fail startup rather than silently falling back. Model context limits, Pi tool output limits, and Pi's own renderer limits still apply. Reload/restart the ACP process after updating realagy to generate the revisioned derivative.
+With `fullMcpOutput: true`, the derived agy bypasses both the common tool-output decorator and the native model-input serializers' MCP limits, so ordinary MCP results and the JSON aggregate returned by `parallel` avoid both preview and per-step truncation. On agy 1.5.9 the decorator-only patch still left a 48 KiB serialization cap; selectors for official Windows/Linux x64 and macOS arm64 binaries are captured in `tests/fixtures/mcp-limit-selectors-1.5.9.json`, with per-type instruction-execution regression tests. Unknown layouts disqualify the candidate. Model context limits, Pi tool output limits, and Pi's own renderer limits still apply. Reload/restart the ACP process after updating realagy to generate the revisioned derivative.
 
 Live Linux agy 1.5.9 checks verified all independent random head/middle/tail markers in 56,130-byte and 300,130-byte single results, a 306,697-byte `parallel` aggregate (six markers), and 480,130-byte user input. MCP output alone was also checked with context unlocking disabled. Windows and macOS validation here is offline against official binaries and captured selector instructions, not a claim of live execution on those operating systems.
 
@@ -131,13 +135,26 @@ A warm turn with a short transcript delta and a large text-only user message can
 
 A fresh replay is a single ACP prompt, not a sequence of priming turns. It contains the current `<pi-system>` sections, earlier messages inside `<pi_history>`, and the newest user input outside that block. Trailing pi-lens ephemeral user injections are kept with the current user input, exactly once. Later assistant/tool-result messages remain in history. Historical user and tool-result images in retained messages are reattached as ordered ACP image blocks, identified by numbered references in the replay; current input images follow them and are identified when historical images are present. An image removed upstream cannot be recovered. Warm sessions continue to use their native history without resending old images.
 
-History has a UTF-8 byte budget of 2,200,000 bytes when the context gates are unlocked and 160,000 bytes otherwise (below agy's 192,000-byte single-USER_INPUT truncation line). Pi selects complete historical messages newest-first, omits the oldest prefix, and records the omission inside the block. The newest user input is always complete, even when it alone exceeds the history budget; only an oversized newest historical tool result may be head-truncated with an explicit marker.
+`src/context-contract.ts` sets the UTF-8 replay budget for each mode. Pi-managed mode uses 2,200,000 bytes. Native mode uses 160,000 bytes. The provider records the mode in each warm checkpoint and sends it with each new turn. A changed or unknown checkpoint mode requires fresh replay. Both drivers compare the requested mode with the running connection before opening a session. Broker IPC uses version 2 to prevent older brokers from ignoring the check. The upstream ACP protocol stays at version 1.
+
+The planner keeps the newest user input intact and selects complete historical messages newest-first. Native mode can omit older history or shorten an oversized historical tool result with a marker. In Pi-managed mode, Realagy refuses a replay that would omit history, truncate a tool result, or discard a historical image. It checks a fallback replay only if the existing session cannot continue. A complete warm delta can still proceed. The `context-contract` diagnostic reports `local-only` evidence. Neither an ACP handshake nor a local replay check proves what the model received.
 
 Historical image replay is separately limited to 20 images and 20 MiB of decoded image data, selected newest first within the retained messages; omitted images carry explicit in-history notices. Live images are not subject to the historical replay limit. If a historical message is removed by the text budget, its images are removed with it. An oversized truncated tool result does not replay its images and says so.
 
 `/tree` still restores Pi's tool loadout from the selected branch (`_restoreToolsFromTranscript()`). realagy records active tools on `session_before_tree` and, on `session_tree`, deactivates only situational tools that navigation activated and that the target branch never declared. This keeps the branch's declared tool set stable without making native checkpoints authoritative.
 
 Normal turns therefore reuse the same ACP session and send only appended input. Once Pi compacts, edits, or rolls back effective history, the next turn performs a fresh `<pi_history>` replay instead of retaining hidden agy-only context or applying reclaim thresholds. This is deliberately the same reuse-or-rebuild rule as DSH, with Pi naming and Pi's existing message serialization.
+
+## Passive context observations
+
+Run `/realagy context` in the parent Pi. It reads counters in memory for the current Pi runtime, including prompts from workers that share the backend. It does not start `agy`, call a model, or fetch quota. Reports survive backend restarts but reset when Pi reloads the extension. With `REALAGY_TRACE_USAGE` enabled, `context-sample` events also go to the existing diagnostic trace. These samples contain no message text, tool content, image data, paths, or session IDs.
+
+`src/acp/context-monitor.ts` counts each ACP `session/prompt` that finishes with `end_turn`, including individual transcript parts. Counts are grouped by the CLI version from `initialize` and the connection's context mode. Text and resource sizes are UTF-8 bytes, not tokens. Context occupancy comes from the last valid `usage_update` during the request. Reported token usage comes from `PromptResponse.usage` and can include several model calls. Missing measurements are not zero usage.
+
+- A large drop means positive occupancy fell by at least half and at least 4,096 tokens. This heuristic compares consecutive reports only for the same connection, session, model, and window size. A new or reopened session, cancellation, failure, or missing reading breaks the comparison.
+- A short echo means the nonempty text chunks that ACP echoed for a plain text prompt contained fewer bytes than the input. Prompts with resources or images and prompts without a text echo are not comparable.
+
+These are signals for investigation. Neither proves what reached the model. They never trigger a retry, version switch, or change to Pi's compaction policy.
 
 ## Usage, context, and quota
 

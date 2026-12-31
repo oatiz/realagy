@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 export type BinaryFormat = "elf" | "pe" | "macho";
 export type BinaryArch = "x64" | "arm64";
 export type ExecutableRegion = { offset: number; vaddr: number; size: number };
-export type ExecutableImage = { format: BinaryFormat; arch: BinaryArch; executable: ExecutableRegion[] };
+export type ExecutableImage = { format: BinaryFormat; arch: BinaryArch; executable: ExecutableRegion[]; versionHint?: string };
 
 const ELF_MACHINE_X64 = 62;
 const ELF_MACHINE_ARM64 = 183;
@@ -125,9 +125,20 @@ function parseMachoHeader(header: Buffer, fileSize: number): { arch: BinaryArch;
 	return { arch, commands };
 }
 
+// Display only. The Go module version is "(devel)". Recent agy releases store
+// their printable release string in __noptrdata, not the dependency strings in __TEXT.
+function agyVersionHint(buildInfo: Buffer, globals: Buffer): string | undefined {
+	if (!buildInfo.includes("path\tgoogle3/third_party/jetski/cmd/cli/cli\n")) return undefined;
+	const versions = globals.toString("latin1").matchAll(/(?<![\d.])((?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2})\n\0/g);
+	const first = versions.next().value?.[1];
+	return versions.next().done ? first : undefined;
+}
+
 function machoImage(data: Buffer): ExecutableImage {
 	const { arch, commands } = parseMachoHeader(data, data.length);
 	const executable: ExecutableRegion[] = [];
+	const metadata = new Map<string, Buffer>();
+	let ambiguous = false;
 	let cursor = 32;
 	for (let index = 0; index < commands; index++) {
 		if (!bounded(data, cursor, 8)) throw new Error("Invalid agy Mach-O load command.");
@@ -140,7 +151,16 @@ function machoImage(data: Buffer): ExecutableImage {
 			if (!bounded(data, cursor + 72, sectionCount * 80)) throw new Error("Invalid agy Mach-O section table.");
 			for (let sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
 				const section = cursor + 72 + sectionIndex * 80;
-				if (fixedString(data, section) !== "__text" || fixedString(data, section + 16) !== "__TEXT") continue;
+				const name = fixedString(data, section);
+				const segment = fixedString(data, section + 16);
+				if (arch === "arm64" && segment === "__DATA" && fixedString(data, cursor + 8) === segment
+					&& (name === "__go_buildinfo" || name === "__noptrdata")) {
+					const start = data.readUInt32LE(section + 48);
+					const length = Number(data.readBigUInt64LE(section + 40));
+					if (metadata.has(name) || section + 80 > cursor + size || !bounded(data, start, length)) ambiguous = true;
+					else metadata.set(name, data.subarray(start, start + Math.min(length, 8192)));
+				}
+				if (name !== "__text" || segment !== "__TEXT") continue;
 				const vaddr = u64(data, section + 32);
 				const sectionSize = u64(data, section + 40);
 				const offset = data.readUInt32LE(section + 48);
@@ -150,7 +170,9 @@ function machoImage(data: Buffer): ExecutableImage {
 		}
 		cursor += size;
 	}
-	return { format: "macho", arch, executable };
+	const info = metadata.get("__go_buildinfo"), globals = metadata.get("__noptrdata");
+	const versionHint = !ambiguous && info && globals ? agyVersionHint(info, globals) : undefined;
+	return { format: "macho", arch, executable, ...(versionHint && { versionHint }) };
 }
 
 /** Inspect only the leading executable header bytes (up to 64 KiB) to classify

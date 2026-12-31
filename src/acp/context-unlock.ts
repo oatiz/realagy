@@ -4,9 +4,10 @@
 // Authentication, client identity, telemetry, signing, and session code are not
 // targets. Unknown function or instruction layouts fail closed.
 
-import { decodeBlTarget } from "./arm64.js";
+import { decodeBlTarget, goStackSplitOffset } from "./arm64.js";
 import type { BinaryArch, BinaryFormat } from "./binary-image.js";
 import { buildGoFunctions, findGoText, type GoFunctions } from "./go-symbols.js";
+import { withPatchCheck } from "./patch-check.js";
 
 const FUNC_OFFERS = "model.SelectorModel.offersContextWindow";
 const FUNC_STORE_CW = "store.(*Store).ContextWindow";
@@ -18,6 +19,9 @@ const FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey";
 const FUNC_MAX_STEP_TOKENS = "chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep";
 const FUNC_ONEHARNESS_STEP = "serializers.DefaultSerializer.stepToMessage";
 const FUNC_OVERRIDE = "store.AutoCompactOverride";
+const FUNC_SHOULD_CHECKPOINT = "checkpoint.shouldCheckpoint";
+const FUNC_STEP_COMPACT = "stepcompactor.CompactIfNeeded";
+const FUNC_MORESTACK_NOCTXT = "runtime.morestack_noctxt";
 
 const NOP_ARM64 = word(0xd503201f);
 const RET_TRUE_ARM64 = Buffer.concat([word(0x52800020), word(0xd65f03c0)]);
@@ -26,6 +30,7 @@ const CLAMP_256K_ARM64 = Buffer.from("04009dd26400a0f27f00046b04009dd26400a0f263
 const CLAMP_256K_X64 = Buffer.from("81fa00e80300be00e803000f42f2", "hex");
 const PATCH_256K_X64 = Buffer.concat([Buffer.from("89d6", "hex"), Buffer.alloc(12, 0x90)]);
 const MOV_X2_XZR = 0xaa1f03e2;
+const MOV_X6_XZR = 0xaa1f03e6;
 const MOV_X0_X2 = 0xaa0203e0;
 const X64_ZERO_EAX = Buffer.from("31c0", "hex");
 const ONEHARNESS_BEQ_WORD = 0x540000c0;
@@ -73,6 +78,18 @@ function encodeB(pc: number, target: number, link = false): number {
 function decodeImm19(instruction: number): number {
 	let immediate = (instruction >>> 5) & 0x7ffff;
 	if (immediate & 0x40000) immediate -= 0x80000;
+	return immediate;
+}
+
+function decodeImm14(instruction: number): number {
+	let immediate = (instruction >>> 5) & 0x3fff;
+	if (immediate & 0x2000) immediate -= 0x4000;
+	return immediate;
+}
+
+function decodeImm9(instruction: number): number {
+	let immediate = (instruction >>> 12) & 0x1ff;
+	if (immediate & 0x100) immediate -= 0x200;
 	return immediate;
 }
 
@@ -496,41 +513,184 @@ function gate4b(layout: Layout): ContextUnlockGate {
 // automatic hooks read separate local controls: a checkpoint enable bit and a
 // mechanical compaction threshold. Select the existing disabled path in each
 // hook, without changing the model configuration, error handlers or manual UI.
-const AUTO_HOOKS = [
-	{
-		gate: "auto-checkpoint", name: "checkpoint.shouldCheckpoint", size: 384,
-		start: 32, load: 44, exit: 320,
-		guard: Buffer.from("050900b4a66040f9c60800b4c600403986080036", "hex"),
-		returns: Buffer.from("e0031faae1031faae2031faafd835ff8fe0745f8c0035fd6", "hex"),
-	},
-	{
-		gate: "step-compaction", name: "stepcompactor.CompactIfNeeded", size: 5120,
-		start: 52, load: 72, exit: 2428,
-		guard: Buffer.from("620000b4460840f902000014e6031faa660000b4c60c40b902000014e6031faae603062a264900b4034900b4673440f9c74800b4", "hex"),
-		returns: Buffer.from("e0031faae1031faae2031faafdfb7fa9ff431891c0035fd6", "hex"),
-	},
-] as const;
+const STEP_GUARD_PREFIX = words(0xb4000062, 0xf9400846, 0x14000002, MOV_X6_XZR, 0xb4000066);
+const STEP_GUARD_MID = words(0x14000002, MOV_X6_XZR, 0x2a0603e6);
+const STEP_ZERO_RETURN_HEAD = words(0xaa1f03e0, 0xaa1f03e1, MOV_X2_XZR, 0xa97ffbfd);
+const STEP_MORESTACK_SAVE = words(0xa90087e0, 0xa9018fe2, 0xf90017e4, 0xaa1e03e3);
+const STEP_MORESTACK_RESTORE = words(0xa94087e0, 0xa9418fe2, 0xf94017e4);
+
+function hasCheckpointEntryPrologue(body: Buffer, guard: number, frame: number, exit: number): boolean {
+	// Go's small-frame stack check precedes the frame save and two argument spills.
+	if (guard < 32 || frame > 128 || body.readUInt32LE(0) !== 0xf9400b90 || body.readUInt32LE(4) !== 0xeb3063ff) return false;
+	const stackBranch = body.readUInt32LE(8);
+	const morestack = 8 + decodeImm19(stackBranch) * 4;
+	if (((stackBranch & 0xff00001f) >>> 0) !== 0x54000009 || morestack < exit + 24 || morestack >= body.length) return false;
+	const alloc = body.readUInt32LE(12);
+	if (((alloc & 0xffe00fff) >>> 0) !== 0xf8000ffe || decodeImm9(alloc) !== -frame) return false;
+	const spills = words(
+		0xf81f83fd, 0xd10023fd,
+		0xa90007e0 | ((frame / 8 + 1) << 15),
+		0xa9000fe2 | ((frame / 8 + 3) << 15),
+	);
+	if (!body.subarray(16, 32).equals(spills)) return false;
+	for (let pos = 32; pos < guard; pos += 4) {
+		if (!body.subarray(pos, pos + 4).equals(NOP_ARM64)) return false;
+	}
+	return true;
+}
+
+function findCheckpointLoad(body: Buffer): { load: number; changed: boolean } | undefined {
+	if (body.length % 4 !== 0) return undefined;
+	let match: { guard: number; frameSize: number; exit: number; changed: boolean } | undefined;
+	for (let rel = 0; rel + 20 <= body.length; rel += 4) {
+		const cbzObj = body.readUInt32LE(rel);
+		const loadPtr = body.readUInt32LE(rel + 4);
+		const cbzPtr = body.readUInt32LE(rel + 8);
+		const loadFlag = body.readUInt32LE(rel + 12);
+		const tbzFlag = body.readUInt32LE(rel + 16);
+		if (((cbzObj & 0xff00001f) >>> 0) !== 0xb4000005 || loadPtr !== 0xf94060a6) continue;
+		if (((cbzPtr & 0xff00001f) >>> 0) !== 0xb4000006) continue;
+		const changed = loadFlag === 0x394000c6;
+		if (!changed && loadFlag !== MOV_X6_XZR) continue;
+		if (((tbzFlag & 0xfff8001f) >>> 0) !== 0x36000006) continue;
+
+		const exit = rel + decodeImm19(cbzObj) * 4;
+		if (exit < rel + 20 || exit + 24 > body.length) continue;
+		if (rel + 8 + decodeImm19(cbzPtr) * 4 !== exit || rel + 16 + decodeImm14(tbzFlag) * 4 !== exit) continue;
+
+		if (body.readUInt32LE(exit) !== 0xaa1f03e0
+			|| body.readUInt32LE(exit + 4) !== 0xaa1f03e1
+			|| body.readUInt32LE(exit + 8) !== MOV_X2_XZR
+			|| body.readUInt32LE(exit + 12) !== 0xf85f83fd
+			|| body.readUInt32LE(exit + 20) !== 0xd65f03c0) {
+			continue;
+		}
+		const restore = body.readUInt32LE(exit + 16);
+		if (((restore & 0xffe00fff) >>> 0) !== 0xf84007fe) continue;
+		const frameSize = decodeImm9(restore);
+		if (frameSize <= 0 || frameSize % 16 !== 0) continue;
+		if (match) return undefined;
+		match = { guard: rel, frameSize, exit, changed };
+	}
+	if (!match || !hasCheckpointEntryPrologue(body, match.guard, match.frameSize, match.exit)) return undefined;
+	return { load: match.guard + 12, changed: match.changed };
+}
+
+function hasStepCompactionFrame(
+	body: Buffer,
+	guard: number,
+	frame: number,
+	exit: number,
+	morestack: number,
+): boolean {
+	// Go's large-frame stack check precedes frame allocation, ctx spills, and nil receiver guards.
+	if (guard < 52 || morestack < exit + 24) return false;
+	if (body.readUInt32LE(0) !== 0xf9400b90
+		|| body.readUInt32LE(4) !== ((0xd10003f1 | ((frame - 0x80) << 10)) >>> 0)
+		|| body.readUInt32LE(8) !== 0xeb10023f) {
+		return false;
+	}
+	const prologue = words(
+		0xd10003f4 | (frame << 10),
+		0xa93ffa9d, 0x9100029f, 0xd10023fd,
+		0xf90003e0 | (((frame + 8) / 8) << 10),
+		0xf90003e1 | (((frame + 16) / 8) << 10),
+	);
+	if (!body.subarray(16, 40).equals(prologue)) return false;
+
+	let pos = 40;
+	while (pos < guard && body.subarray(pos, pos + 4).equals(NOP_ARM64)) pos += 4;
+	if (pos + 12 > guard) return false;
+	const cbzObj = body.readUInt32LE(pos);
+	const loadPair = body.readUInt32LE(pos + 4);
+	const cbzInner = body.readUInt32LE(pos + 8);
+	if (((cbzObj & 0xff00001f) >>> 0) !== 0xb4000004
+		|| loadPair !== 0xa9401484
+		|| ((cbzInner & 0xff00001f) >>> 0) !== 0xb4000004) {
+		return false;
+	}
+	const earlyExit = pos + decodeImm19(cbzObj) * 4;
+	if (pos + 8 + decodeImm19(cbzInner) * 4 !== earlyExit
+		|| earlyExit < guard + 52
+		|| earlyExit + 24 > morestack
+		|| !body.subarray(earlyExit, earlyExit + 24).equals(body.subarray(exit, exit + 24))) {
+		return false;
+	}
+	for (pos += 12; pos < guard; pos += 4) {
+		if (!body.subarray(pos, pos + 4).equals(NOP_ARM64)) return false;
+	}
+	return true;
+}
+
+function findStepCompactionLoad(body: Buffer, morestack: number): { load: number; changed: boolean } | undefined {
+	let match: { guard: number; frameSize: number; exit: number; changed: boolean } | undefined;
+	for (let rel = 0; rel + 36 <= body.length; rel += 4) {
+		if (body.readUInt32LE(rel) !== 0xb4000062 || !body.subarray(rel, rel + 20).equals(STEP_GUARD_PREFIX)) continue;
+		const loadThreshold = body.readUInt32LE(rel + 20);
+		const changed = loadThreshold === 0xb9400cc6;
+		if (!changed && loadThreshold !== MOV_X6_XZR) continue;
+		if (!body.subarray(rel + 24, rel + 36).equals(STEP_GUARD_MID)) continue;
+		if (match || rel + 52 > body.length) return undefined;
+
+		const cbzThreshold = body.readUInt32LE(rel + 36);
+		const cbzArg3 = body.readUInt32LE(rel + 40);
+		const loadField = body.readUInt32LE(rel + 44);
+		const cbzField = body.readUInt32LE(rel + 48);
+		if (((cbzThreshold & 0xff00001f) >>> 0) !== 0xb4000006
+			|| ((cbzArg3 & 0xff00001f) >>> 0) !== 0xb4000003
+			|| loadField !== 0xf9403467
+			|| ((cbzField & 0xff00001f) >>> 0) !== 0xb4000007) {
+			return undefined;
+		}
+		const exit = rel + 36 + decodeImm19(cbzThreshold) * 4;
+		if (exit < rel + 52 || exit + 24 > body.length) return undefined;
+		if (rel + 40 + decodeImm19(cbzArg3) * 4 !== exit || rel + 48 + decodeImm19(cbzField) * 4 !== exit) return undefined;
+		if (!body.subarray(exit, exit + 16).equals(STEP_ZERO_RETURN_HEAD) || body.readUInt32LE(exit + 20) !== 0xd65f03c0) {
+			return undefined;
+		}
+		const restore = body.readUInt32LE(exit + 16);
+		if (((restore & 0xffc003ff) >>> 0) !== 0x910003ff) return undefined;
+		const frameSize = (restore >>> 10) & 0xfff;
+		if (frameSize <= 128 || frameSize % 16 !== 0) return undefined;
+		match = { guard: rel, frameSize, exit, changed };
+	}
+	if (!match || !hasStepCompactionFrame(body, match.guard, match.frameSize, match.exit, morestack)) return undefined;
+	return { load: match.guard + 20, changed: match.changed };
+}
+
+function checkpointCompactionGate(layout: Layout): ContextUnlockGate {
+	return withPatchCheck("checkpoint.shouldCheckpoint", () => {
+		const { body, offset, va } = functionBody(layout, FUNC_SHOULD_CHECKPOINT, 0);
+		const match = offset % 4 === 0 && va % 4 === 0 && findCheckpointLoad(body);
+		if (!match) fail(`${FUNC_SHOULD_CHECKPOINT}: unverified local compaction guard or exit`);
+		if (match.changed) body.writeUInt32LE(MOV_X6_XZR, match.load);
+		return { gate: "auto-checkpoint", changed: match.changed, detail: `${FUNC_SHOULD_CHECKPOINT}: use native no-compaction exit` };
+	});
+}
+
+function stepCompactionGate(layout: Layout): ContextUnlockGate {
+	return withPatchCheck("stepcompactor.CompactIfNeeded", () => {
+		const { body, offset, va } = functionBody(layout, FUNC_STEP_COMPACT, 0);
+		const runtime = required(layout, FUNC_MORESTACK_NOCTXT);
+		const slow = goStackSplitOffset(body, va, layout.textVa + runtime.entryOff, STEP_MORESTACK_SAVE, STEP_MORESTACK_RESTORE);
+		const match = offset % 4 === 0 && va % 4 === 0 && slow !== undefined && findStepCompactionLoad(body, slow);
+		if (!match) fail(`${FUNC_STEP_COMPACT}: unverified local compaction guard or exit`);
+		if (match.changed) body.writeUInt32LE(MOV_X6_XZR, match.load);
+		return { gate: "step-compaction", changed: match.changed, detail: `${FUNC_STEP_COMPACT}: use native no-compaction exit` };
+	});
+}
 
 function autoCompactionGates(layout: Layout): ContextUnlockGate[] {
-	const window = functionBody(layout, FUNC_STORE_CW, 0);
-	const auto = required(layout, FUNC_AUTO_WINDOW);
-	if (window.body.length !== 64 || auto.size !== 400 || layout.functions.has(FUNC_STORE_CHOICE)
-		|| decodeBlTarget(window.va + 24, window.body.readUInt32LE(24)) !== layout.textVa + auto.entryOff) {
-		fail("unverified native context window layout");
-	}
-	required(layout, FUNC_ONEHARNESS_STEP);
-	return AUTO_HOOKS.map(({ gate, name, size, start, load, exit, guard, returns }) => {
-		const { body } = functionBody(layout, name, 0);
-		const disabled = Buffer.from(guard);
-		disabled.writeUInt32LE(0xaa1f03e6, load - start); // mov x6, xzr
-		const site = body.subarray(start, start + guard.length);
-		const changed = site.equals(guard);
-		if (body.length !== size || (!changed && !site.equals(disabled)) || !body.subarray(exit, exit + returns.length).equals(returns)) {
-			fail(`${name}: unverified local compaction guard or exit`);
+	withPatchCheck("native-window", () => {
+		const window = functionBody(layout, FUNC_STORE_CW, 0);
+		const auto = required(layout, FUNC_AUTO_WINDOW);
+		if (window.body.length !== 64 || auto.size !== 400 || layout.functions.has(FUNC_STORE_CHOICE)
+			|| decodeBlTarget(window.va + 24, window.body.readUInt32LE(24)) !== layout.textVa + auto.entryOff) {
+			fail("unverified native context window layout");
 		}
-		if (changed) disabled.copy(site);
-		return { gate, changed, detail: `${name}: use native no-compaction exit` };
 	});
+	withPatchCheck("input-serializer", () => required(layout, FUNC_ONEHARNESS_STEP));
+	return [checkpointCompactionGate(layout), stepCompactionGate(layout)];
 }
 
 /** Apply every context gate to a copy of `source`; the source Buffer is untouched. */
@@ -543,14 +703,21 @@ export function patchAgyContextUnlock(source: Buffer): ContextUnlockResult {
 		textOff: text.textOff,
 		arch: text.arch,
 	};
+	const gates: ContextUnlockGate[] = [];
 	// 1.5.23 also has AutoCompactWindow but still uses the selector UI.
-	if (!layout.functions.has(FUNC_OFFERS) && layout.functions.has(FUNC_AUTO_WINDOW)) {
-		if (text.format !== "macho" || text.arch !== "arm64") fail("unverified native context window platform");
-		const gates = [...autoCompactionGates(layout), gate3a(layout), gate4a(layout), gate4b(layout)];
-		return { data: layout.data, format: text.format, arch: text.arch, gates };
+	const native = !layout.functions.has(FUNC_OFFERS) && layout.functions.has(FUNC_AUTO_WINDOW);
+	if (native) {
+		withPatchCheck("native-window", () => {
+			if (text.format !== "macho" || text.arch !== "arm64") fail("unverified native context window platform");
+		});
+		gates.push(...autoCompactionGates(layout));
+	} else if (layout.functions.has(FUNC_OFFERS) || layout.functions.has(FUNC_STORE_CW)) {
+		gates.push(withPatchCheck("selector-window", () => gate1(layout)));
+		gates.push(withPatchCheck("store-window", () => gate2(layout)));
 	}
-	const serverOnly = !layout.functions.has(FUNC_OFFERS) && !layout.functions.has(FUNC_STORE_CW);
-	const patches = serverOnly ? [gate3a, gate3b, gate4a, gate4b] : [gate1, gate2, gate3a, gate3b, gate4a, gate4b];
-	const gates = patches.map((patch) => patch(layout));
+	gates.push(withPatchCheck("checkpoint-limit", () => gate3a(layout)));
+	if (!native) gates.push(withPatchCheck("checkpoint-override", () => gate3b(layout)));
+	gates.push(withPatchCheck("input-legacy", () => gate4a(layout)));
+	gates.push(withPatchCheck("input-serializer", () => gate4b(layout)));
 	return { data: layout.data, format: text.format, arch: text.arch, gates };
 }

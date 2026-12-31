@@ -13,6 +13,7 @@ import {
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import { CONTEXT_CONTRACTS, INCOMPLETE_REPLAY, type ContextMode } from "./context-contract.js";
 import type { AgyStepUsage, AgyUsage, DriverActivity, DriverTurnRequest, TurnDriver, TurnHandle, TurnOutcome } from "./driver-types.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
 import { nativeToolLine } from "./native-tools.js";
@@ -634,7 +635,8 @@ export interface StreamSimpleDeps {
 	roundTrips: ToolRoundTrips;
 	sessions?: AcpSessions;
 	meter?: UsageMeter;
-	/** Live replay budget: 2.2 MB unlocked, 160 KB with native context gates. */
+	contextMode?: () => ContextMode;
+	/** Custom replay budget for drivers without a managed context contract. */
 	replayBudgetBytes?: () => number;
 	/** Live inactivity guard cap in minutes; 0, the default, disables it. */
 	inactivityMin?: () => number | undefined;
@@ -647,51 +649,33 @@ export interface StreamSimpleDeps {
 
 export function createStreamSimple(deps: StreamSimpleDeps) {
 	const sessions = deps.sessions ?? {};
-	const remember = (warm: WarmSession, settled: boolean, canRetire = false): void => {
-		sessions.warm = warm;
-		if (settled) sessions.onWarm?.(warm, canRetire);
-	};
-	/** Record a settled turn after completion, or after an abort once agy
-	 *  recorded its prompt. Failed turns never publish a new checkpoint. */
-	const recordWarm = (
-		targetContext: TranscriptContext,
-		outcome: TurnOutcome,
-		final: AssistantMessage,
-		extraToolsText?: string,
-	): void => {
-		if (outcome.status !== "OK" || !outcome.conversationId || sessions.turnCwd === undefined) return;
-		if (outcome.aborted && outcome.promptDelivered !== true) return;
-		const warm = warmAfterTurn(targetContext, final, outcome.conversationId, sessions.turnCwd, extraToolsText);
-		warm.nativeStep = outcome.nativeStep;
-		remember(warm, true, !outcome.aborted && !quotaExhaustion(outcome.response) && !agyCapacityNotice(outcome.response));
-	};
-	/** At a pi tool call the native session holds the transcript through toolUse;
-	 *  retain that exact prefix in memory if Esc interrupts the running tool. */
-	const recordStep = (
-		targetContext: TranscriptContext,
-		call: Extract<DriverActivity, { type: "bridge_call" }>,
-		assistant: AssistantMessage,
-		extraToolsText?: string,
-	): void => {
-		if (!call.sessionId || sessions.turnCwd === undefined) return;
-		remember(warmAfterTurn(targetContext, assistant, call.sessionId, sessions.turnCwd, extraToolsText), false);
-	};
 	return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
 		const blocks: BlockState = { partial: newAssistant(model), textIdx: null, thinkingIdx: null, started: false, usage: {} };
 		let extraToolsText: string | undefined;
+		const contextMode = deps.contextMode?.();
+		const remember = (sessionId: string, final: AssistantMessage, outcome?: TurnOutcome): void => {
+			if (sessions.turnCwd === undefined) return;
+			const warm = warmAfterTurn(context, final, sessionId, sessions.turnCwd, extraToolsText);
+			if (contextMode) warm.contextMode = contextMode;
+			sessions.warm = warm;
+			if (outcome?.status !== "OK") return;
+			warm.nativeStep = outcome.nativeStep;
+			sessions.onWarm?.(warm, !outcome.aborted && !quotaExhaustion(outcome.response) && !agyCapacityNotice(outcome.response));
+		};
 		const onCompleted = (outcome: TurnOutcome, final: AssistantMessage): void => {
-			recordWarm(context, outcome, final, extraToolsText);
+			if (outcome.status !== "OK" || !outcome.conversationId || (outcome.aborted && !outcome.promptDelivered)) return;
+			remember(outcome.conversationId, final, outcome);
 		};
 		let activeSpec: { model: string; effort?: string } | undefined;
 		const onToolCall = (handle: TurnHandle, assistant: AssistantMessage, call: Extract<DriverActivity, { type: "bridge_call" }>): void => {
-			recordStep(context, call, assistant, extraToolsText);
+			if (call.sessionId) remember(call.sessionId, assistant);
 			const parked = { handle, model: activeSpec?.model, effort: activeSpec?.effort };
 			sessions.parked = parked;
 			void handle.outcome.then((outcome) => {
 				if (sessions.parked !== parked) return;
 				sessions.parked = undefined;
-				recordWarm(context, outcome, assistant, extraToolsText);
+				onCompleted(outcome, assistant);
 			});
 		};
 		void (async () => {
@@ -718,7 +702,9 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 					results.length > 0 &&
 					parkedSpec?.model !== undefined &&
 					(parkedSpec.model !== targetModel || parkedSpec.effort !== targetEffort);
-				const budget = deps.replayBudgetBytes?.() ?? UNLOCKED_REPLAY_BUDGET_BYTES;
+				const budget = contextMode ? CONTEXT_CONTRACTS[contextMode].replayBudgetBytes
+					: deps.replayBudgetBytes?.() ?? UNLOCKED_REPLAY_BUDGET_BYTES;
+				const modeChanged = contextMode !== undefined && sessions.warm !== undefined && sessions.warm.contextMode !== contextMode;
 				// The next turn respawns agy (a tool call activated a tool the
 				// bridge never declared, so the policy changed): the parked native
 				// turn cannot continue. Its results are not resolved to it, since
@@ -726,8 +712,8 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 				// again in a resumed session's delta; the cancel fails its calls
 				// (failParkedCalls) and the turn replays fresh.
 				const respawn = results.length > 0 && deps.driver.outdated?.(targetModel) === true;
-				const canReenter = !respawn && !parkedModelChanged;
-				const plan = respawn
+				const canReenter = !respawn && !modeChanged && !parkedModelChanged;
+				const plan = respawn || modeChanged
 					? planTurn(context, cwd, undefined, budget, extraToolsText)
 					: selectTurnPlan(context, cwd, sessions, budget, extraToolsText);
 				const tools = toolsKey(context);
@@ -780,6 +766,7 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 				// Supersession is not a user Esc. Its outcome must not publish a checkpoint.
 				sessions.parked = undefined;
 				await deps.driver.cancelActive("superseded by a new pi turn");
+				if (contextMode === "pi" && plan.input.replayIncomplete) throw new Error(INCOMPLETE_REPLAY);
 
 				traceUsage("plan", plan.kind === "warm"
 					? { kind: plan.kind, sessionId: plan.sessionId, deltaMessages: plan.deltaMessages, delta: plan.input.contextBlock ? "transcript" : "user", parts: plan.input.parts?.length ?? 0 }
@@ -790,6 +777,7 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 				sessions.turnCwd = cwd;
 				const piSessionId = deps.piSessionId?.();
 				const request: DriverTurnRequest = {
+					...(contextMode ? { contextMode } : {}),
 					cwd,
 					model: targetModel,
 					effort: targetEffort,
@@ -811,6 +799,7 @@ export function createStreamSimple(deps: StreamSimpleDeps) {
 				};
 				const replacement = await options?.onPayload?.(request, model);
 				const sentRequest = (replacement === undefined ? request : replacement) as DriverTurnRequest;
+				if (contextMode && sentRequest.contextMode !== contextMode) throw new Error("The turn payload changed its required context mode.");
 				activeSpec = { model: sentRequest.model, effort: sentRequest.effort };
 				const handle = await deps.driver.run(sentRequest);
 				await options?.onResponse?.({ status: 200, headers: {} }, model);

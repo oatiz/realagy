@@ -34,10 +34,12 @@ The catalog comes live from agy and depends on the account.
 
 | Command | What it does |
 | --- | --- |
-| `/realagy` | Open an interactive Settings / Usage / Setup menu (cancel returns without running a command) |
+| `/realagy` | Open the Settings, Usage, Context, Patches, or Setup menu |
 | `/realagy settings` | Configure Agy auto-compaction bypass, Pi-only agent profile, and optional Pi token-limit overrides (`~/.pi/agent/realagy/config.json`) |
 | `/realagy setup` | Checks agy: shows install steps when it is missing, sign-in steps when it cannot start a session, and reloads the model catalog when it is ready |
 | `/realagy refresh` | Refresh the model catalog and update its local cache |
+| `/realagy context` | Show the parent Pi's [passive context observations](docs/architecture.md#passive-context-observations) by agy version and mode. No backend startup, model request, or quota lookup. |
+| `/realagy patches` | Show the last [patch report](docs/configuration.md#patch-report) in the parent Pi, including the failed check and fallback build if available. Does not start `agy`. |
 | `/realagy usage` | Cache-hit rate for this session plus every quota group's 5-hour and weekly remaining share and reset times (from the live `agy acp` server, or `agy --print /usage`) |
 
 Quota is fetched only when you run `/realagy usage`. There is no engine switch, delegation tool, or global MCP registration.
@@ -95,6 +97,8 @@ Out of the box (`noAutoCompaction: true`), realagy starts an embedded loopback C
 
 
 Realagy derives a private executable in `~/.pi/agent/realagy/derived-bin/` on Windows x64, Linux x64, and macOS arm64. It raises the tool declaration budget and, by default, unlocks context and input limits and removes MCP output truncation. It verifies binary layouts and SHA-256 hashes and signs macOS derivatives locally. It never changes the installed `agy` or `PATH`.
+
+On each backend start, Realagy tries the installed CLI first. If a changed build has an unsupported layout or fails the ACP handshake, Realagy can retry once with the last verified build for the same installation and patch settings. It warns you when it switches. It does not download a CLI, disable features, or retry a prompt. See [upgrade and cache behavior](docs/configuration.md#realagy-settings-and-configjson).
 
 Run `/realagy settings` to change the process options or Pi's token limits. Model metadata updates immediately. The Broker waits for active sessions to finish before restarting with new process settings. Pi reuses the native session for exact-prefix turns. Compaction, edits, and `/tree` navigation trigger a bounded `<pi_history>` replay (2.2 MB unlocked, 160 KB otherwise).
 
@@ -157,7 +161,7 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 | `src/tool-loadout.ts` | Undoes the situational tools pi's `/tree` restore activates |
 | `src/quota.ts`, `src/usage-trace.ts` | Cache/quota meter, quota-exhaustion notice, usage diagnostics |
 | `src/acp/setup.ts` | Finding `agy` and its data dir |
-| `src/acp/derived-agy.ts`, `context-unlock.ts`, `go-symbols.ts`, `output-patch.ts`, `binary-image.ts` | One SHA-256-keyed private agy derivative, Go `pclntab` symbol lookup, context-window/input unlock, target-preserving MCP output patch, ELF/PE/Mach-O inspection |
+| `src/acp/agy-backend.ts`, `derived-agy.ts`, `context-unlock.ts`, `go-symbols.ts`, `output-patch.ts`, `binary-image.ts` | Verified backend selection and startup, private agy derivatives, Go `pclntab` symbol lookup, context and output handling, ELF/PE/Mach-O inspection |
 | `src/broker/` | Shared backend, client drivers, discovery, transport, and session routing |
 | `src/acp/connection.ts`, `events.ts`, `jsonrpc.ts` | `agy acp` process, ACP protocol, and frame mapping |
 | `src/acp/catalog-proxy.ts` | Loopback Cloud Code proxy (default on), upstream limit capture, catalog compaction rewrite, upstream proxy support |

@@ -170,6 +170,38 @@ afterEach(async () => {
 });
 
 describe("AgyBroker + BrokerClientDriver (Layer 2 concurrent & fault-injection)", () => {
+	it("collects one local context sample per completed ACP prompt across shared clients", async () => {
+		const samples: unknown[] = [];
+		const { broker, captureFile } = createTestBroker({ onContextSample: sample => samples.push(sample) });
+		const inputs = ["private-one", "private-two-世界"];
+		await Promise.all(inputs.map(async (prompt, index) => {
+			const piSessionId = `passive-${index}`;
+			const driver = trackDriver(new BrokerClientDriver({ piSessionId, transport: broker.createInProcessTransport({ piSessionId }) }));
+			const { outcome } = await runDriverTurn(driver, makeTurnRequest({ prompt }));
+			expect(outcome.status).toBe("OK");
+		}));
+		expect(samples).toHaveLength(2);
+		for (const prompt of inputs) {
+			expect(samples).toContainEqual(expect.objectContaining({
+				version: "1.5.23-test", promptBytes: Buffer.byteLength(prompt), echoBytes: Buffer.byteLength(prompt), shortEcho: false,
+			}));
+		}
+		expect(JSON.stringify(samples)).not.toMatch(/private-|passive-/);
+		expect(readCapture(captureFile).filter(e => e.method === "session/prompt")).toHaveLength(2);
+		expect(broker.getStats().spawnCount).toBe(1);
+	});
+
+	it("rejects a Pi-managed replay on a native generation before opening a session", async () => {
+		const { broker, captureFile } = createTestBroker({ noAutoCompaction: false });
+		const piSessionId = "context-contract";
+		const driver = trackDriver(new BrokerClientDriver({ piSessionId, transport: broker.createInProcessTransport({ piSessionId }) }));
+		const { outcome } = await runDriverTurn(driver, makeTurnRequest({ contextMode: "pi" }));
+		expect(outcome.error).toMatch(/CONTEXT_MODE_MISMATCH/);
+		expect(readCapture(captureFile).some(e => e.method === "session/new" || e.method === "session/prompt")).toBe(false);
+		expect((await runDriverTurn(driver, makeTurnRequest({ contextMode: "native" }))).outcome.status).toBe("OK");
+		expect(broker.getStats().spawnCount).toBe(1);
+	});
+
 	it("preloads a cold catalog before Pi tools exist, then freezes the real tools for the first turn", async () => {
 		let ready = false, readsBeforeReady = 0;
 		const { broker, descriptorPath, captureFile } = createTestBroker({ getInitialTools: () => {

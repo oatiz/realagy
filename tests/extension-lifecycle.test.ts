@@ -336,6 +336,74 @@ describe("agy background work in pi", () => {
 });
 
 describe("shared-agy lazy startup, role split, and teardown", () => {
+	it("shows the fallback reason once even when the first handshake precedes session_start", async () => {
+		const session = await start({ existingAgentDir: agentDirWithModels(), skipSessionStart: true });
+		const retry = (sourceSha256: string) => {
+			session.broker!.log("agy-patch-report", {
+				sourceSha256, installedVersion: "1.6.7", failedStep: "context-unlock", failedCheck: "checkpoint.shouldCheckpoint",
+				modules: { "context-unlock": "failed" },
+			});
+			session.broker!.log("agy-fallback", { version: "1.6.6", stage: "patch", sourceSha256, stableSourceSha256: "c".repeat(64) });
+		};
+		retry("a".repeat(64));
+		expect(session.ui.notify).not.toHaveBeenCalled();
+		session.handlers.get("session_start")!({}, session.ctx);
+		retry("a".repeat(64));
+		expect(session.ui.notify).toHaveBeenCalledTimes(1);
+		expect(session.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/fallback agy 1\.6\.6.*Installed agy 1\.6\.7.*continue.*checkpoint\.shouldCheckpoint.*\/realagy patches/s), "warning");
+		retry("b".repeat(64));
+		expect(session.ui.notify).toHaveBeenCalledTimes(2);
+		await session.shutdown();
+		retry("b".repeat(64));
+		expect(session.ui.notify).toHaveBeenCalledTimes(2);
+	});
+
+	it("setup names the fallback, then announces recovery exactly once even on warm startup", async () => {
+		const session = await start({ existingAgentDir: agentDirWithModels() });
+		const log = session.broker!.log;
+		const sourceSha256 = "a".repeat(64);
+		const report = { sourceSha256, installedVersion: "1.6.7", modules: { "context-unlock": "cached" } };
+		const installed = () => {
+			log("agy-patch-report", report);
+			log("agy-started", { sourceSha256, version: "1.6.7" });
+		};
+		installed();
+		expect(session.ui.notify).not.toHaveBeenCalled();
+		log("agy-patch-report", report);
+		log("agy-fallback", { sourceSha256, version: "1.6.6", stableSourceSha256: "b".repeat(64), stage: "initialize" });
+		expect(session.ui.notify.mock.lastCall?.[0]).toContain("ACP startup handshake failed");
+		mocks.ensure.mockReturnValue({ ok: true, bin: "/bin/agy" });
+		mocks.listModels.mockResolvedValueOnce(TEST_MODELS);
+		await session.commands.get("realagy").handler("setup", session.ctx);
+		expect(session.ui.notify.mock.lastCall?.[0]).toContain("ready: fallback agy 1.6.6");
+		session.ui.notify.mockClear();
+		installed();
+		installed();
+		expect(session.ui.notify).toHaveBeenCalledTimes(1);
+		expect(session.ui.notify).toHaveBeenCalledWith(expect.stringContaining("installed agy 1.6.7 started"), "info");
+		await session.shutdown();
+	});
+
+	it("setup and refresh explain failed fallback without duplicate sign-in or network advice", async () => {
+		const session = await start({ existingAgentDir: agentDirWithModels() });
+		const sourceSha256 = "a".repeat(64);
+		mocks.ensure.mockReturnValue({ ok: true, bin: "agy" });
+		mocks.listModels.mockImplementation(async () => {
+			session.broker!.log("agy-patch-report", { sourceSha256, failedStep: "context-unlock", modules: { "context-unlock": "failed" } });
+			session.broker!.log("agy-fallback-failed", { sourceSha256, stage: "patch", failure: "missing" });
+			throw new Error("private startup details");
+		});
+		for (const command of ["setup", "refresh"]) {
+			session.ui.notify.mockClear();
+			await session.commands.get("realagy").handler(command, session.ctx);
+			expect(session.ui.notify).toHaveBeenCalledTimes(1);
+			const message = session.ui.notify.mock.lastCall?.[0];
+			expect(message).toContain("No verified fallback");
+			expect(message).not.toMatch(/private|login|network|continue/i);
+		}
+		await session.shutdown();
+	});
+
 	it("INV-2: parent warm-cache startup and session_start spawn 0 agy and never call listModels automatically", async () => {
 		const session = await start({ existingAgentDir: agentDirWithModels(), model: { provider: "antigravity", id: "gemini-4-argon" } });
 		expect(mocks.brokerConstructed).toHaveBeenCalledTimes(1);
@@ -426,6 +494,9 @@ describe("shared-agy lazy startup, role split, and teardown", () => {
 		expect(mocks.listModels).not.toHaveBeenCalled();
 		expect(mocks.ensure).not.toHaveBeenCalled();
 		expect(session.ui.notify).not.toHaveBeenCalled();
+
+		await session.commands.get("realagy").handler("patches", session.ctx);
+		expect(session.ui.notify.mock.lastCall?.[0]).toContain("Run /realagy patches in the parent Pi");
 
 		// Worker remains configured even when local resolveAgyBinary() is null.
 		const provider = mocks.register.mock.calls[0]![0];
@@ -697,7 +768,69 @@ describe("extension session lifecycle", () => {
 		expect(session.ui.notify).not.toHaveBeenCalled();
 	});
 
-	it("opens Settings, Usage, or Setup from bare /realagy and honors menu cancellation", async () => {
+	it("reports passive observations by version and mode without launching agy or querying quota", async () => {
+		const session = await start({ existingAgentDir: agentDirWithModels() });
+		const show = () => session.commands.get("realagy").handler("context", session.ctx);
+		await show();
+		expect(session.ui.notify.mock.lastCall?.[0]).toMatch(/No completed ACP prompts/);
+		const sample = { version: "1.6.5", mode: "pi", promptBytes: 17, resourceBytes: 3, images: 0, echoBytes: 12, shortEcho: true, totalTokens: 120, occupancy: { used: 2500, size: 10000 } };
+		session.broker!.onContextSample(sample);
+		session.broker!.onContextSample({ ...sample, previousUsed: 8000, occupancyDrop: true });
+		session.broker!.onContextSample({ ...sample, version: "1.6.6", mode: "native" });
+		await show();
+		const report = session.ui.notify.mock.lastCall?.[0];
+		expect(report).toMatch(/agy 1\.6\.5 · pi · 2 completed/);
+		expect(report).toContain("34 text bytes");
+		expect(report).toContain("2500 / 10000 tokens");
+		expect(report).toContain("240 tokens across 2 reports");
+		expect(report).toContain("Large drops: 1/1 · Short echoes: 2/2");
+		expect(report).toContain("8000 to 2500 tokens");
+		expect(report).toContain("12 of 17 text bytes");
+		expect(report).toContain("agy 1.6.6 · native");
+		expect(mocks.getLiveAgyPid).not.toHaveBeenCalled();
+		expect(mocks.ensure).not.toHaveBeenCalled();
+		expect(mocks.listModels).not.toHaveBeenCalled();
+		expect(mocks.fetchCliUsage).not.toHaveBeenCalled();
+		await session.shutdown();
+	});
+
+	it("shows the latest installed CLI patch report without a new launch or a quota call", async () => {
+		const session = await start({ existingAgentDir: agentDirWithModels() });
+		const show = async () => {
+			await session.commands.get("realagy").handler("patches", session.ctx);
+			return session.ui.notify.mock.lastCall?.[0];
+		};
+		expect(await show()).toMatch(/No patch report/);
+		const sourceSha256 = "a".repeat(64);
+		session.broker!.log("agy-patch-report", {
+			sourceSha256,
+			modules: { "customization-budget": "verified", "context-unlock": "failed", "output-decorator": "not-checked", "mcp-serialization": "not-checked" },
+			failedStep: "context-unlock", failedCheck: "stepcompactor.CompactIfNeeded",
+		});
+		session.broker!.log("agy-fallback", { version: "1.6.6", sourceSha256, stage: "patch", reason: "Unsupported context-unlock layout" });
+		const report = await show();
+		expect(report).toContain("aaaaaaaaaaaa");
+		expect(report).toContain("customization-budget: verified");
+		expect(report).toContain("context-unlock: failed");
+		expect(report).toContain("stepcompactor.CompactIfNeeded");
+		expect(report).toContain("mcp-serialization: not checked");
+		expect(report).toContain("Fallback: agy 1.6.6");
+		session.broker!.log("agy-patch-report", {
+			sourceSha256: "b".repeat(64),
+			modules: { "customization-budget": "cached", "context-unlock": "disabled", "output-decorator": "cached", "mcp-serialization": "cached" },
+		});
+		const next = await show();
+		expect(next).toContain("context-unlock: disabled");
+		expect(next).toContain("output-decorator: cached");
+		expect(next).not.toMatch(/Fallback|failed|stepcompactor/);
+		expect(mocks.getLiveAgyPid).not.toHaveBeenCalled();
+		expect(mocks.ensure).not.toHaveBeenCalled();
+		expect(mocks.listModels).not.toHaveBeenCalled();
+		expect(mocks.fetchCliUsage).not.toHaveBeenCalled();
+		await session.shutdown();
+	});
+
+	it("opens Settings, Usage, Context, Patches, or Setup from bare /realagy and honors menu cancellation", async () => {
 		mocks.ensure.mockReturnValue({ ok: true, bin: "agy" });
 		mocks.listModels.mockResolvedValue([{ id: "gemini-4-carbon", full: "gemini-4-carbon-high", name: "Gemini 4 Carbon" }]);
 		const session = await start({ existingAgentDir: agentDirWithModels() });
@@ -712,12 +845,16 @@ describe("extension session lifecycle", () => {
 
 		selected = "Settings";
 		await invoke();
-		expect(select).toHaveBeenCalledWith("Antigravity", ["Settings", "Usage", "Setup"]);
+		expect(select).toHaveBeenCalledWith("Antigravity", ["Settings", "Usage", "Context", "Patches", "Setup"]);
 		expect(select).toHaveBeenCalledWith("Antigravity settings", expect.any(Array));
 
 		selected = "Usage";
 		await invoke();
 		expect(session.ui.notify).toHaveBeenLastCalledWith("REPORT", "info");
+
+		selected = "Patches";
+		await invoke();
+		expect(session.ui.notify.mock.lastCall?.[0]).toMatch(/No patch report/);
 
 		selected = "Setup";
 		await invoke();
@@ -739,7 +876,7 @@ describe("extension session lifecycle", () => {
 		const realagy = session.commands.get("realagy");
 		expect([...session.commands.keys()]).toEqual(["realagy"]);
 		expect(realagy.getArgumentCompletions("u")).toEqual([{ value: "usage", label: "usage", description: "Cache hits and plan quota" }]);
-		expect(realagy.getArgumentCompletions("").map((item: { value: string }) => item.value)).toEqual(["settings", "setup", "refresh", "usage"]);
+		expect(realagy.getArgumentCompletions("").map((item: { value: string }) => item.value)).toEqual(["settings", "setup", "refresh", "usage", "context", "patches"]);
 		expect(realagy.getArgumentCompletions("x")).toBeNull();
 
 		const pending = realagy.handler("usage", session.ctx);

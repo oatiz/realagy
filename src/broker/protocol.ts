@@ -2,11 +2,12 @@
 // No runtime dependency on AcpConnection or the Pi SDK.
 
 import crypto from "node:crypto";
+import type { ContextMode } from "../context-contract.js";
 import type { AgyUsage } from "../driver-types.js";
 import type { BridgeResult } from "../mcp-server.js";
 import type { AgyModelEntry } from "../models.js";
 
-export const BROKER_PROTOCOL_VERSION = 1 as const;
+export const BROKER_PROTOCOL_VERSION = 2 as const;
 export const BROKER_MAX_FRAME_BYTES = 64 * 1024 * 1024;
 export const BROKER_AUTH_TIMEOUT_MS = 3_000;
 export const PI_CALL_TOOL_NAME = "pi_call_tool" as const;
@@ -87,6 +88,8 @@ export const BROKER_ERROR_CODES = [
 	"UNBOUND_CONVERSATION_ID",
 	"TOOL_NOT_DISPATCHABLE",
 	"BACKEND_START_FAILED",
+	"CONTEXT_MODE_MISMATCH",
+	"INCOMPLETE_REPLAY",
 	"ACP_AUTH_REQUIRED",
 	"BACKEND_EXITED",
 	"INTERNAL_ERROR",
@@ -144,6 +147,7 @@ export interface OwnedAcpSession {
 }
 
 export interface TurnStartParams {
+	readonly contextMode?: ContextMode;
 	readonly turnId: string;
 	readonly piSessionId: string;
 	readonly cwd: string;
@@ -158,6 +162,7 @@ export interface TurnStartParams {
 	readonly contextBlock?: { uri: string; text: string };
 	readonly parts?: ReadonlyArray<{ prompt: string; contextBlock: { uri: string; text: string } }>;
 	readonly fallback?: {
+		readonly replayIncomplete?: true;
 		prompt: string;
 		images?: ReadonlyArray<{ data: string; mimeType: string }>;
 		contextBlock?: { uri: string; text: string };

@@ -34,7 +34,8 @@ import { SessionRetention } from "./session-retention.js";
 import { AcpConnection, type AcpExitInfo, type AcpMcpServer } from "./connection.js";
 import { CatalogProxy } from "./catalog-proxy.js";
 import { isAgyRetryNotice, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
-import { deriveAgy } from "./derived-agy.js";
+import { startAgyBackend } from "./agy-backend.js";
+import { contextMismatch, INCOMPLETE_REPLAY } from "../context-contract.js";
 import { resolveAgyLaunch } from "./agy-launch.js";
 import { conversationDbPath, lastStepIdx, readStepState, siblingUsage, summarizeSteps, userInputSince, type StepTokens, type StepUsage } from "./step-usage.js";
 import { nativeToolLabel, nativeToolTarget, PI_BRIDGE_SERVER, type NativeToolEvent } from "../native-tools.js";
@@ -175,6 +176,7 @@ export class AcpDriver implements TurnDriver {
 	#conn: AcpConnection | undefined;
 	/** Pending start of #conn: concurrent callers share one handshake. */
 	#starting: Promise<AcpConnection> | undefined;
+	#closeEpoch = 0;
 	#catalogRequests = new Set<Promise<unknown>>();
 	#active: ActiveTurn | undefined;
 	#queueTail: Promise<void> = Promise.resolve();
@@ -185,8 +187,6 @@ export class AcpDriver implements TurnDriver {
 	#background: BackgroundMessages | undefined;
 	/** Shared by real Agy respawns while noAutoCompaction is enabled. */
 	#catalogProxy: CatalogProxy | undefined;
-	/** Whether the live `#conn` was spawned with the catalog proxy. */
-	#connNoAutoCompaction: boolean | undefined;
 	/** The system-prompt append the live `#conn` was spawned with. */
 	#connSystemPrompt: string | undefined;
 	/** `agentName` when the live `#conn` was spawned; unlike `conn.agent` it
@@ -343,6 +343,8 @@ export class AcpDriver implements TurnDriver {
 		if (turn.closed) return;
 		turn.conn = conn;
 
+		const mismatch = contextMismatch(request.contextMode, conn.contextMode);
+		if (mismatch) throw new Error(mismatch);
 		const sessionMode = await this.#openSession(turn, conn);
 		if (turn.closed || sessionMode === undefined) return;
 		if (conn === this.#conn) this.#liveSessions.add(turn.sessionId);
@@ -462,6 +464,9 @@ export class AcpDriver implements TurnDriver {
 			this.#log("session-reopen-failed", { sessionId: id, message: describe(err) });
 		}
 		if (turn.closed) return undefined;
+		if (id && turn.request.contextMode === "pi" && (!turn.request.fallback || turn.request.fallback.replayIncomplete)) {
+			throw new Error(INCOMPLETE_REPLAY);
+		}
 		try {
 			const created = await conn.newSession(turn.request.cwd);
 			this.#opts.sessionRetention?.created(created.sessionId, conn.pid);
@@ -700,7 +705,6 @@ export class AcpDriver implements TurnDriver {
 	#onConnectionExit(conn: AcpConnection, info: AcpExitInfo): void {
 		if (this.#conn === conn) {
 			this.#conn = undefined;
-			this.#connNoAutoCompaction = undefined;
 			this.#liveSessions.clear();
 			// agy's background tasks and subagents died with it.
 			this.#background?.forgetAll();
@@ -770,9 +774,10 @@ export class AcpDriver implements TurnDriver {
 			: [conn.agent, this.#opts.agent ? this.#resolveAgent(model) : conn.agent];
 		if (to !== from) return { reason: "agent-changed", data: { from: from ?? null, to: to ?? null } };
 		if (this.#resolveSystemPrompt(conn.agent) !== this.#connSystemPrompt) return { reason: "system-prompt-changed" };
-		if (!this.#opts.binArgs && this.#connNoAutoCompaction !== undefined) {
+		if (!this.#opts.binArgs) {
+			const current = conn.contextMode === "pi";
 			const next = this.#noAutoCompaction();
-			if (next !== this.#connNoAutoCompaction) return { reason: "compaction-changed", data: { from: this.#connNoAutoCompaction, to: next } };
+			if (next !== current) return { reason: "compaction-changed", data: { from: current, to: next } };
 		}
 		return undefined;
 	}
@@ -780,7 +785,6 @@ export class AcpDriver implements TurnDriver {
 	#retire(conn: AcpConnection, reason: string, data?: unknown): void {
 		this.#log(reason, data);
 		this.#conn = undefined;
-		this.#connNoAutoCompaction = undefined;
 		this.#liveSessions.clear();
 		this.#background?.forgetAll();
 		conn.kill();
@@ -807,24 +811,18 @@ export class AcpDriver implements TurnDriver {
 		return typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin;
 	}
 
-	/** realagy's single private agy (src/acp/derived-agy.ts); explicit binArgs
-	 *  (test servers and other ACP implementations) use the binary as given. */
-	#deriveBin(source: string): Promise<string> {
-		if (this.#opts.binArgs) return Promise.resolve(source);
-		const fullMcpOutput = typeof this.#opts.fullMcpOutput === "function" ? this.#opts.fullMcpOutput() : this.#opts.fullMcpOutput !== false;
-		const contextUnlock = this.#noAutoCompaction();
-		return (this.#opts.deriveBin ?? deriveAgy)(source, { fullMcpOutput, contextUnlock, log: (msg, data) => this.#log(msg, data) });
-	}
-
 	async #startConnection(cwd: string, model?: string): Promise<AcpConnection> {
 		const agentName = this.#resolveAgentName(model);
 		const agent = this.#resolveAgent(model);
 		let conn: AcpConnection | undefined;
-		let bin = this.#sourceBin();
+		const bin = this.#sourceBin();
+		const epoch = this.#closeEpoch;
+		const assertOpen = () => {
+			if (epoch !== this.#closeEpoch) throw new Error("Antigravity driver closed during startup");
+		};
 		try {
 			const launch = this.#opts.binArgs ? { bin } : resolveAgyLaunch(bin);
-			bin = launch.bin;
-			bin = await this.#deriveBin(bin);
+			const fullMcpOutput = typeof this.#opts.fullMcpOutput === "function" ? this.#opts.fullMcpOutput() : this.#opts.fullMcpOutput !== false;
 			let binArgs = this.#opts.binArgs;
 			const useCatalogProxy = !binArgs && this.#noAutoCompaction();
 			if (useCatalogProxy) {
@@ -836,34 +834,39 @@ export class AcpDriver implements TurnDriver {
 				const endpoint = await this.#catalogProxy.start();
 				binArgs = ["acp", "--cloud_code_endpoint", endpoint];
 			}
-			conn = new AcpConnection({
-				bin,
-				binArgs,
-				agent,
-				extraEnv: { ...this.#opts.extraEnv, ...launch.extraEnv },
-				cwd,
-				mcpServers: this.#opts.mcpServers,
-				log: (msg, data) => this.#log(msg, data),
-				systemPrompt: this.#opts.systemPrompt,
-				// Fail-closed: only skipPermissions turns approve agy's requests.
-				permissions: () => (this.#active?.request.skipPermissions ? "auto" : "deny"),
-				onUpdate: (sessionId, update) => this.#onConnectionUpdate(conn!, sessionId, update),
-				onExit: (info) => this.#onConnectionExit(conn!, info),
+			assertOpen();
+			const log = (msg: string, data?: unknown) => this.#log(msg, data);
+			conn = await startAgyBackend({
+				installation: bin, source: launch.bin, binArgs: this.#opts.binArgs,
+				fullMcpOutput, contextUnlock: useCatalogProxy, deriveBin: this.#opts.deriveBin, assertOpen, log,
+			}, (executable) => {
+				const attempt = new AcpConnection({
+					bin: executable, binArgs, agent, cwd, log,
+					contextMode: useCatalogProxy ? "pi" : "native",
+					extraEnv: { ...this.#opts.extraEnv, ...launch.extraEnv },
+					mcpServers: this.#opts.mcpServers,
+					systemPrompt: this.#opts.systemPrompt,
+					permissions: () => (this.#active?.request.skipPermissions ? "auto" : "deny"),
+					onUpdate: (sessionId, update) => this.#onConnectionUpdate(attempt, sessionId, update),
+					onExit: (info) => this.#onConnectionExit(attempt, info),
+				});
+				conn = attempt;
+				this.#conn = attempt;
+				log("spawn", { bin: executable, agent: agent ?? null, noAutoCompaction: useCatalogProxy });
+				return attempt;
 			});
-			this.#conn = conn;
-			this.#connNoAutoCompaction = useCatalogProxy;
+			assertOpen();
+			if (!conn.alive) throw new Error("Antigravity CLI exited during startup");
 			this.#connSystemPrompt = this.#resolveSystemPrompt(agent);
 			this.#connAgentName = agentName;
 			this.#liveSessions.clear();
-			this.#log("spawn", { bin, agent: agent ?? null, noAutoCompaction: useCatalogProxy });
-			await conn.start();
 			return conn;
 		} catch (err) {
 			// A server that spawned but failed the handshake must not leak:
 			// it runs in its own process group and would outlive pi.
 			if (conn) {
 				if (this.#conn === conn) this.#conn = undefined;
-				conn.kill();
+				await conn.stop();
 			}
 			this.#log("start-failed", { message: describe(err) });
 			throw new Error(`Cannot start the Antigravity CLI (${bin}): ${describe(err)}. Check the CLI and patch compatibility, then retry /realagy setup.`);
@@ -1045,7 +1048,6 @@ export class AcpDriver implements TurnDriver {
 		if (starting) await starting.catch(() => undefined);
 		const conn = this.#conn;
 		this.#conn = undefined;
-		this.#connNoAutoCompaction = undefined;
 		this.#liveSessions.clear();
 		conn?.kill();
 		const catalogProxy = this.#catalogProxy;
@@ -1057,11 +1059,11 @@ export class AcpDriver implements TurnDriver {
 	 *  turn respawns it (pi replaces extensions on /new, /resume, /reload). */
 	async close(): Promise<void> {
 		this.#log("close");
+		this.#closeEpoch++;
 		const turn = this.#active;
 		if (turn && !turn.closed) this.#failTurn(turn, "Antigravity driver shut down mid-turn");
 		const conn = this.#conn;
 		this.#conn = undefined;
-		this.#connNoAutoCompaction = undefined;
 		this.#starting = undefined;
 		this.#liveSessions.clear();
 		conn?.kill();

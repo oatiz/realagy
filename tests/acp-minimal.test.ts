@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, test } from "vitest";
 import { AcpConnection, type AcpExitInfo, type AcpPermissionRequest } from "../src/acp/connection.js";
 import { AcpDriver } from "../src/acp/driver.js";
+import type { ContextSample } from "../src/acp/context-monitor.js";
 import { MAX_FRAME_BYTES } from "../src/frame-guard.js";
 
 const tempDirs: string[] = [];
@@ -84,7 +85,7 @@ test.skipIf(process.platform === "win32").each(["overflow", "stdin"])(
 				const bytes = fs.readSync(0, data);
 				fs.closeSync(0);
 				const { id } = JSON.parse(data.toString("utf8", 0, bytes));
-				console.log(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+				console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } }));
 			}
 		`);
 		const exits: AcpExitInfo[] = [];
@@ -366,4 +367,92 @@ test("per-call systemPromptAppend and mcpServers override defaults on newSession
 	}
 	// closeSession is a safe no-op once the connection is no longer alive.
 	await connection.closeSession("session-1");
+});
+
+test("passive context samples count the actual ACP blocks, not cumulative token usage or other sessions", async () => {
+	const { capture, binArgs } = customServerFixture(`
+		import fs from "node:fs";
+		import readline from "node:readline";
+		const send = o => console.log(JSON.stringify({jsonrpc:"2.0", ...o}));
+		for await (const line of readline.createInterface({ input: process.stdin })) {
+			const {id, method, params} = JSON.parse(line);
+			fs.appendFileSync(process.argv[2], method+"\\n");
+			if (method === "initialize") {
+				send({id, result:{protocolVersion:1, agentInfo:{version:"1.6.6"}}});
+			} else if (method === "session/prompt") {
+				const text = params.prompt.at(-1).text;
+				const [used, size, echo] = text.split(":");
+				const update = (update, sessionId = params.sessionId) => send({method:"session/update", params:{sessionId, update}});
+				if (echo !== "missing") {
+					for (const chunk of [text.slice(0, 4), echo === "short" ? "" : text.slice(4)]) {
+						update({sessionUpdate:"user_message_chunk", content:{type:"text", text:chunk}});
+					}
+				}
+				if (used !== "missing") update({sessionUpdate:"usage_update", used:+used, size:+size});
+				update({sessionUpdate:"usage_update", used:-1, size:0});
+				update({sessionUpdate:"usage_update", used:1, size:100000}, "unrelated");
+				update({sessionUpdate:"usage_update", used:2, size:100000}, null);
+				if (echo === "error") send({id,error:{code:-32603,message:"failed"}});
+				else send({id,result:{stopReason:echo === "cancel" ? "cancelled" : "end_turn",usage:{inputTokens:72000,outputTokens:3000,totalTokens:75000}}});
+			} else send({id, result:{}});
+		}
+	`);
+	const samples: ContextSample[] = [];
+	const logs: unknown[] = [];
+	const conn = new AcpConnection({
+		bin: process.execPath, binArgs, cwd: process.cwd(), contextMode: "pi",
+		onUpdate() {}, onExit() {}, onContextSample: sample => samples.push(sample),
+		log(event, data) { if (event === "context-sample") logs.push(data); },
+	});
+	try {
+		await conn.start();
+		const id = "private-session";
+		const model = (value: string) => conn.setConfigOption(id, "model", value);
+		await model("private-model");
+		const large = `20000:100000:full:private-text-${"文".repeat(70_000)}`;
+		await conn.prompt(id, large);
+		assert.equal(samples[0].promptBytes, Buffer.byteLength(large));
+		assert.equal(samples[0].echoBytes, samples[0].promptBytes);
+		assert.equal(samples[0].shortEcho, false);
+		await conn.prompt("second", "100:100000:missing");
+		assert.equal(samples[1].previousUsed, undefined);
+		assert.equal(samples[1].shortEcho, false);
+		await model("private-model");
+		await conn.prompt(id, "7000:100000:short:private-text");
+		const drop = samples[2];
+		assert.equal(drop.version, "1.6.6");
+		assert.equal(drop.mode, "pi");
+		assert.equal(drop.previousUsed, 20000);
+		assert.deepEqual(drop.occupancy, { used: 7000, size: 100000 });
+		assert.equal(drop.totalTokens, 75000);
+		assert.ok(drop.occupancyDrop && drop.shortEcho);
+		await conn.prompt(id, "100:90000:short", [{data:"aW1hZ2U=",mimeType:"image/png"}], {uri:"pi://private",text:"资源"});
+		assert.equal(samples[3].resourceBytes, 6);
+		assert.equal(samples[3].images, 1);
+		assert.equal(samples[3].echoBytes, undefined);
+		assert.equal(samples[3].previousUsed, undefined);
+		await conn.prompt(id, "30000:100000:full");
+		await model("other-model");
+		await conn.prompt(id, "100:100000:full");
+		assert.equal(samples.at(-1)?.previousUsed, undefined);
+		await conn.prompt(id, "50000:100000:full");
+		await conn.reopenSession(id, process.cwd());
+		await model("other-model");
+		await conn.prompt(id, "100:100000:full");
+		assert.equal(samples.at(-1)?.previousUsed, undefined);
+		for (const reason of ["cancel", "error"]) {
+			await conn.prompt(id, "30000:100000:full");
+			const count = samples.length;
+			const request = conn.prompt(id, `120:100000:${reason}`);
+			if (reason === "error") await assert.rejects(request); else await request;
+			assert.equal(samples.length, count);
+			await model("other-model");
+			await conn.prompt(id, "100:100000:full");
+			assert.equal(samples.at(-1)?.previousUsed, undefined);
+		}
+		assert.deepEqual(logs, samples);
+		assert.doesNotMatch(JSON.stringify(logs), /private|资源|aW1hZ2U=|文/);
+		const sent = fs.readFileSync(capture, "utf8").trim().split("\n");
+		assert.equal(sent.filter(m => m === "session/prompt").length, samples.length + 2);
+	} finally { await conn.stop(); }
 });

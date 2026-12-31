@@ -3,6 +3,7 @@
 // change the tool-result cases (legacy MCP oneof 47, Cortex generic tool 132).
 import { buildGoFunctions, findGoText } from "./go-symbols.js";
 import { inspectExecutable, type BinaryArch } from "./binary-image.js";
+import { withPatchCheck } from "./patch-check.js";
 
 const SERIALIZER = "serializers.DefaultSerializer.stepToMessage";
 const LEGACY = "chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep";
@@ -54,9 +55,8 @@ class Slot {
 	}
 }
 
+const ARM_SERIALIZER_SIZE = 28;
 const X64_SERIALIZER = hex("83fa0e750a488bbc2438020000eb1183fa17750431ffeb08488bbc2430020000");
-const ARM_SERIALIZER = words(0x710038bf, 0x540000c0, 0x71005cbf, 0x54000061, 0xaa1f03e4, 0x14000002, 0xaa0303e4);
-const ARM_SERIALIZER_164 = words(0x7100391f, 0x540000c0, 0x71005d1f, 0x54000061, 0xaa1f03e6, 0x14000002, 0xaa0503e6);
 const X64_LEGACY = hex("83f808740583f8137526488b4c2420488b094885c97412488b49780f1f4400004885c974048b09eb0231c94863c9eb05488b4c2408");
 const ARM_LEGACY = words(
 	0x7100201f, 0x54000060, 0x71004c1f, 0x54000161,
@@ -65,21 +65,58 @@ const ARM_LEGACY = words(
 	0x93407c22, 0x14000002, 0xf9400be2,
 );
 
-function serializerSlot(arch: BinaryArch, unlocked: boolean, modern: boolean): Buffer {
+// Safe Go ARM64 GP registers: x0..x17 and x19..x26 (excludes platform x18,
+// Go REGTMP x27, goroutine g x28, FP x29, LR x30, and SP/XZR x31).
+type ArmSerializerRegs = { type: number; ordinary: number; result: number };
+const isSafeArm64Reg = (reg: number): boolean => reg >= 0 && reg <= 26 && reg !== 18;
+const armCmpWImm = (reg: number, imm12: number): number => (0x7100001f | (imm12 << 10) | (reg << 5)) >>> 0;
+const armMovX = (dst: number, src: number): number => (0xaa0003e0 | (src << 16) | dst) >>> 0;
+const armCselEq = (dst: number, whenEq: number, whenNe: number): number =>
+	(0x9a800000 | (whenNe << 16) | (whenEq << 5) | dst) >>> 0;
+
+function armSerializerOriginal({ type, ordinary, result }: ArmSerializerRegs, unlocked: boolean): Buffer {
+	return words(
+		armCmpWImm(type, 14),
+		unlocked ? 0x54000060 : 0x540000c0,
+		armCmpWImm(type, 23),
+		0x54000061,
+		armMovX(result, 31),
+		0x14000002,
+		armMovX(result, ordinary),
+	);
+}
+
+function armSerializerSlot({ type, ordinary, result }: ArmSerializerRegs, unlocked: boolean): Buffer {
+	// x<result> holds the user limit on entry, x<ordinary> the ordinary limit, w<type> the step type.
+	return words(
+		armCmpWImm(type, 14),
+		armCselEq(result, unlocked ? 31 : result, ordinary),
+		armCmpWImm(type, 23),
+		armCselEq(result, 31, result),
+		armCmpWImm(type, 132),
+		armCselEq(result, 31, result),
+		NOP_ARM,
+	);
+}
+
+function matchArm64Serializer(body: Buffer, at: number, userInputUnlocked: boolean): Buffer | undefined {
+	const compare = body.readUInt32LE(at);
+	const merge = body.readUInt32LE(at + ARM_SERIALIZER_SIZE);
+	if (((compare & 0xfffffc1f) >>> 0) !== 0x7100381f || ((merge & 0xfffffc1f) >>> 0) !== 0xf100001f) return undefined;
+	const type = (compare >>> 5) & 31;
+	const result = (merge >>> 5) & 31;
+	const patched = body.readUInt32LE(at + 24) === NOP_ARM;
+	const ordinary = (body.readUInt32LE(at + (patched ? 4 : 24)) >>> 16) & 31;
+	if (!isSafeArm64Reg(type) || !isSafeArm64Reg(ordinary) || !isSafeArm64Reg(result)) return undefined;
+	if (type === ordinary || type === result || ordinary === result) return undefined;
+	const regs = { type, ordinary, result };
+	const replacement = armSerializerSlot(regs, userInputUnlocked);
+	const expected = patched ? replacement : armSerializerOriginal(regs, userInputUnlocked);
+	return body.subarray(at, at + ARM_SERIALIZER_SIZE).equals(expected) ? replacement : undefined;
+}
+
+function x64SerializerSlot(unlocked: boolean): Buffer {
 	const s = new Slot();
-	if (arch === "arm64") {
-		if (modern) {
-			// 1.6.4: w8 is the step, x5 the ordinary limit, x6 the user limit and result.
-			s.put(words(0x7100391f, unlocked ? 0x9a8503e6 : 0x9a8500c6));
-			s.put(words(0x71005d1f, 0x9a8603e6, 0x7102111f, 0x9a8603e6));
-			return s.finish(ARM_SERIALIZER_164.length, true);
-		}
-		// x4 already holds the user limit, x3 the ordinary step limit, w5 type.
-		s.put(words(0x710038bf, unlocked ? 0x9a8303e4 : 0x9a830084)); // cmp 14; csel
-		s.put(words(0x71005cbf, 0x9a8403e4)); // step 23 keeps its native zero limit
-		s.put(words(0x710210bf, 0x9a8403e4)); // cmp 132; csel x4,xzr,x4,eq
-		return s.finish(ARM_SERIALIZER.length, true);
-	}
 	if (unlocked) {
 		s.put(hex("31ff83fa0e")); s.jump(0x74, "end");
 		s.put(hex("83fa17")); s.jump(0x74, "end");
@@ -130,43 +167,46 @@ function legacySlot(arch: BinaryArch, unlocked: boolean, userLimitLoad: number):
 }
 
 function limitLayout(arch: BinaryArch, kind: "serializer" | "legacy", userInputUnlocked: boolean, modern: boolean) {
-	const patterns = arch === "arm64"
-		? { serializer: modern ? ARM_SERIALIZER_164 : ARM_SERIALIZER, legacy: ARM_LEGACY }
-		: { serializer: X64_SERIALIZER, legacy: X64_LEGACY };
-	const original = Buffer.from(patterns[kind]);
+	if (kind === "serializer") {
+		const original = Buffer.from(X64_SERIALIZER);
+		if (userInputUnlocked) original.set(hex("31ff909090909090"), 5);
+		return { original, replacement: x64SerializerSlot(userInputUnlocked), merge: hex("4885ff") };
+	}
+	const original = Buffer.from(arch === "arm64" ? ARM_LEGACY : X64_LEGACY);
 	// The legacy user-limit pointer moved from +120 to +128. Match and emit
 	// the same load, including when context unlocking is disabled.
 	const userLimitLoad = modern ? 0xf9404021 : 0xf9403c21;
-	if (modern && kind === "legacy") original.writeUInt32LE(userLimitLoad, 28);
+	if (modern && arch === "arm64") original.writeUInt32LE(userLimitLoad, 28);
 	if (userInputUnlocked) {
-		if (kind === "serializer") {
-			if (arch === "arm64") original.writeUInt32LE(0x54000060, 4);
-			else original.set(hex("31ff909090909090"), 5);
-		} else if (arch === "arm64") {
-			original.set(words(0xaa1f03e2, 0x1400000a), 16);
-		} else {
-			original.set(hex("31c0e927000000"), 10);
-		}
+		if (arch === "arm64") original.set(words(0xaa1f03e2, 0x1400000a), 16);
+		else original.set(hex("31c0e927000000"), 10);
 	}
-	const replacement = kind === "serializer" ? serializerSlot(arch, userInputUnlocked, modern) : legacySlot(arch, userInputUnlocked, userLimitLoad);
 	// Require the native merge instruction too. A coincidental byte sequence
 	// elsewhere in a function must not be accepted as a valid selector.
-	const merges = arch === "arm64"
-		? { serializer: word(modern ? 0xf10000df : 0xf100009f), legacy: word(0xaa0203e0) }
-		: { serializer: hex("4885ff"), legacy: hex("4889c8") };
-	return { original, replacement, merge: merges[kind] };
+	return {
+		original,
+		replacement: legacySlot(arch, userInputUnlocked, userLimitLoad),
+		merge: arch === "arm64" ? word(0xaa0203e0) : hex("4889c8"),
+	};
 }
 
 /** Require one slot across all supported layouts, not one per layout. */
 export function patchMcpLimitBody(body: Buffer, arch: BinaryArch, kind: "serializer" | "legacy", userInputUnlocked: boolean): { data: Buffer; offset: number } {
 	const matches = new Map<number, Buffer>();
-	for (const modern of arch === "arm64" ? [false, true] : [false]) {
-		const { original, replacement, merge } = limitLayout(arch, kind, userInputUnlocked, modern);
-		for (let at = 0; at + original.length + merge.length <= body.length; at += arch === "arm64" ? 4 : 1) {
-			if (!body.subarray(at + original.length, at + original.length + merge.length).equals(merge)) continue;
-			const slot = body.subarray(at, at + original.length);
-			// Both unlocked legacy layouts produce the same bytes at the same offset.
-			if (slot.equals(original) || slot.equals(replacement)) matches.set(at, replacement);
+	if (arch === "arm64" && kind === "serializer") {
+		for (let at = 0; at + ARM_SERIALIZER_SIZE + 4 <= body.length; at += 4) {
+			const replacement = matchArm64Serializer(body, at, userInputUnlocked);
+			if (replacement) matches.set(at, replacement);
+		}
+	} else {
+		for (const modern of arch === "arm64" ? [false, true] : [false]) {
+			const { original, replacement, merge } = limitLayout(arch, kind, userInputUnlocked, modern);
+			for (let at = 0; at + original.length + merge.length <= body.length; at += arch === "arm64" ? 4 : 1) {
+				if (!body.subarray(at + original.length, at + original.length + merge.length).equals(merge)) continue;
+				const slot = body.subarray(at, at + original.length);
+				// Both unlocked legacy layouts produce the same bytes at the same offset.
+				if (slot.equals(original) || slot.equals(replacement)) matches.set(at, replacement);
+			}
 		}
 	}
 	const match = matches.entries().next().value;
@@ -189,20 +229,28 @@ export function patchMcpSerialization(source: Buffer, userInputUnlocked = false)
 	const image = inspectExecutable(source);
 	const data = Buffer.from(source);
 	const gates: McpSerializationPatchResult["gates"] = [];
-	for (const [name, kind] of [[LEGACY, "legacy"], [SERIALIZER, "serializer"]] as const) {
-		const fn = functions.get(name);
-		if (!fn) {
-			if (kind === "legacy" && functions.has(SERIALIZER)) continue;
-			fail(`required MCP serializer symbol not found: ${name}`);
-		}
-		const offset = text.textOff + fn.entryOff;
-		if (fn.size <= 0 || offset < 0 || offset + fn.size > data.length) fail(`invalid function range: ${name}`);
-		if (!image.executable.some((region) => offset >= region.offset && offset + fn.size <= region.offset + region.size)) {
-			fail(`MCP serializer function is outside executable code: ${name}`);
-		}
-		const patched = patchMcpLimitBody(data.subarray(offset, offset + fn.size), text.arch, kind, userInputUnlocked);
-		patched.data.copy(data, offset);
-		gates.push({ function: name, offset: offset + patched.offset });
+	for (const [name, kind, check] of [
+		[LEGACY, "legacy", "mcp-legacy"],
+		[SERIALIZER, "serializer", "mcp-serializer"],
+	] as const) {
+		withPatchCheck(check, () => {
+			const fn = functions.get(name);
+			if (!fn) {
+				if (kind === "legacy" && functions.has(SERIALIZER)) return;
+				fail(`required MCP serializer symbol not found: ${name}`);
+			}
+			const offset = text.textOff + fn.entryOff;
+			if (fn.size <= 0 || offset < 0 || offset + fn.size > data.length
+				|| (text.arch === "arm64" && (offset % 4 !== 0 || fn.size % 4 !== 0))) {
+				fail(`invalid function range: ${name}`);
+			}
+			if (!image.executable.some((region) => offset >= region.offset && offset + fn.size <= region.offset + region.size)) {
+				fail(`MCP serializer function is outside executable code: ${name}`);
+			}
+			const patched = patchMcpLimitBody(data.subarray(offset, offset + fn.size), text.arch, kind, userInputUnlocked);
+			patched.data.copy(data, offset);
+			gates.push({ function: name, offset: offset + patched.offset });
+		});
 	}
 	return { data, gates };
 }

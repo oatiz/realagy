@@ -28,6 +28,8 @@
 //   - agy exits by itself when its stdin closes
 
 import { spawn, type ChildProcess } from "node:child_process";
+import type { ContextMode } from "../context-contract.js";
+import { ContextMonitor, type ContextSample } from "./context-monitor.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession } from "./jsonrpc.js";
@@ -81,6 +83,8 @@ export class AcpAuthError extends Error {
 }
 
 export interface AcpConnectionOptions {
+	contextMode?: ContextMode;
+	onContextSample?: (sample: ContextSample) => void;
 	/** Process working directory for the spawned server. */
 	cwd: string;
 	/** Resolved server binary (or the node executable when binArgs carries the
@@ -134,6 +138,7 @@ export class AcpConnection {
 	#transportFailureReason?: string;
 	#killed = false;
 	#loadingSessions = new Set<string>();
+	readonly #context = new ContextMonitor();
 	#canResume = false;
 	#serverVersion: string | undefined;
 	#exitPromise: Promise<void>;
@@ -154,6 +159,10 @@ export class AcpConnection {
 	/** The custom agent this process was started with. */
 	get agent(): string | undefined {
 		return this.#opts.agent;
+	}
+
+	get contextMode(): ContextMode {
+		return this.#opts.contextMode ?? "native";
 	}
 
 	get serverVersion(): string | undefined {
@@ -236,6 +245,7 @@ export class AcpConnection {
 			},
 			INIT_TIMEOUT_MS,
 		)) as Record<string, unknown> | undefined;
+		if (result?.protocolVersion !== 1) throw new Error("Antigravity CLI did not negotiate ACP protocol version 1.");
 		const info = record(result?.agentInfo);
 		this.#serverVersion = typeof info.version === "string" ? info.version : undefined;
 		const capabilities = record(result?.agentCapabilities);
@@ -254,6 +264,7 @@ export class AcpConnection {
 		if (typeof sessionId !== "string" || sessionId.length === 0) {
 			throw new Error("ACP session/new returned no sessionId");
 		}
+		this.#context.reset(sessionId);
 		const rawModels = record(result?.models).availableModels;
 		const availableModels = Array.isArray(rawModels)
 			? rawModels.flatMap((value) => {
@@ -269,6 +280,7 @@ export class AcpConnection {
 	/** Reopen a persisted session: `session/resume` when advertised (no
 	 *  history replay), else `session/load` with its replay dropped. */
 	async reopenSession(sessionId: string, cwd: string, opts?: AcpSessionRequestOptions): Promise<"resumed" | "loaded"> {
+		this.#context.reset(sessionId);
 		const params = { sessionId, cwd, mcpServers: this.#mcpServers(opts), ...this.#meta(opts) };
 		if (this.#canResume) {
 			await this.request("session/resume", params, SESSION_OP_TIMEOUT_MS);
@@ -284,12 +296,14 @@ export class AcpConnection {
 	}
 
 	async closeSession(sessionId: string): Promise<void> {
+		this.#context.reset(sessionId);
 		if (!this.alive) return;
 		await this.request("session/close", { sessionId }, SESSION_OP_TIMEOUT_MS);
 	}
 
 	async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
 		await this.request("session/set_config_option", { sessionId, configId, value }, SESSION_OP_TIMEOUT_MS);
+		if (configId === "model") this.#context.selectModel(sessionId, value);
 	}
 
 	/** No request timeout on purpose: the driver's inactivity guard governs
@@ -310,18 +324,29 @@ export class AcpConnection {
 		}
 		for (const image of images) blocks.push({ type: "image", data: image.data, mimeType: image.mimeType });
 		blocks.push({ type: "text", text });
-		const result = (await this.request("session/prompt", { sessionId, prompt: blocks })) as Record<string, unknown> | undefined;
-		const stopReason = result?.stopReason;
-		if (typeof stopReason !== "string") {
-			throw new Error("ACP session/prompt returned no stopReason");
+		const observation = this.#context.begin(sessionId, text, contextBlock?.text, images.length);
+		let result: Record<string, unknown> | undefined;
+		try {
+			result = (await this.request("session/prompt", { sessionId, prompt: blocks })) as Record<string, unknown> | undefined;
+		} finally {
+			if (result?.stopReason !== "end_turn") this.#context.reset(sessionId);
 		}
-		// Turn-cumulative usage over all of the prompt's internal model calls.
+		const stopReason = result?.stopReason;
+		if (typeof stopReason !== "string") throw new Error("ACP session/prompt returned no stopReason");
 		const usage = parseAcpTurnUsage(result?.usage);
+		const sample = this.#context.finish(sessionId, observation, this.contextMode, this.serverVersion, usage);
+		if (sample) {
+			try {
+				this.#opts.onContextSample?.(sample);
+				this.#opts.log("context-sample", sample);
+			} catch { /* Diagnostics must not fail a completed prompt. */ }
+		}
 		return { stopReason, ...(usage ? { usage } : {}) };
 	}
 
 	/** Ask the server to end the running prompt (ACP notification). */
 	cancel(sessionId: string): void {
+		this.#context.reset(sessionId);
 		if (!this.alive) return;
 		this.#rpc?.notify("session/cancel", { sessionId });
 	}
@@ -397,6 +422,7 @@ export class AcpConnection {
 				});
 				return;
 			}
+			if (sessionId !== null) this.#context.update(sessionId, record(p.update));
 			this.#opts.onUpdate(sessionId, p.update);
 			return;
 		}

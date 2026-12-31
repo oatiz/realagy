@@ -28,7 +28,9 @@ import {
 	type AcpPermissionRequest,
 	type PermissionResponse,
 } from "../acp/connection.js";
-import { deriveAgy } from "../acp/derived-agy.js";
+import { startAgyBackend } from "../acp/agy-backend.js";
+import { contextMismatch, INCOMPLETE_REPLAY } from "../context-contract.js";
+import type { ContextSample } from "../acp/context-monitor.js";
 import type { SessionRetention } from "../acp/session-retention.js";
 import { conversationDbPath, lastStepIdx, userInputSince } from "../acp/step-usage.js";
 import { installAgentProfile } from "../agent-profile.js";
@@ -127,6 +129,7 @@ export interface AgyBrokerOptions {
 	initialModels?: ReadonlyArray<AgyModelEntry>;
 	/** Called after a live catalog discovery completes. */
 	onCatalogDiscovered?: (models: AgyModelEntry[]) => void;
+	onContextSample?: (sample: ContextSample) => void;
 	/** Directory holding `<sessionId>.db` stores for `expectedStep` verification before reopen. */
 	conversationsDir?: () => string | undefined;
 	/** Optional SessionRetention owned by the Broker ONLY for temporary catalog discovery sessions (C-8). */
@@ -804,23 +807,8 @@ export class AgyBroker implements BrokerServerHandler {
 			mcpHandle = mcpStart.handle;
 			assertNotClosing();
 
-			// 2. Resolve wrapper and derive binary (skipped when explicit binArgs are used).
-			let bin = profileKey.bin;
-			let extraEnv: Record<string, string> | undefined = this.#opts.extraEnv ? { ...this.#opts.extraEnv } : undefined;
-			if (!this.#opts.binArgs) {
-				const launch = resolveAgyLaunch(bin);
-				bin = launch.bin;
-				if (launch.extraEnv) {
-					extraEnv = { ...extraEnv, ...launch.extraEnv };
-				}
-				const deriveFn = this.#opts.deriveBin ?? deriveAgy;
-				bin = await deriveFn(bin, {
-					fullMcpOutput: profileKey.fullMcpOutput,
-					contextUnlock: profileKey.noAutoCompaction,
-					log: (msg, data) => this.#log(msg, data),
-				});
-				assertNotClosing();
-			}
+			const launch = this.#opts.binArgs ? { bin: profileKey.bin } : resolveAgyLaunch(profileKey.bin);
+			const extraEnv = { ...this.#opts.extraEnv, ...launch.extraEnv };
 
 			// 3. Start CatalogProxy when !binArgs && noAutoCompaction.
 			let binArgs = this.#opts.binArgs;
@@ -858,59 +846,42 @@ export class AgyBroker implements BrokerServerHandler {
 				headers: [{ name: TOKEN_HEADER, value: mcpHandle.token }],
 			};
 
-			conn = new AcpConnection({
-				bin,
-				binArgs,
-				agent,
-				extraEnv,
-				cwd: cwd || this.#opts.defaultCwd || process.cwd(),
-				requireSessionId: true,
-				mcpServers: () => [mcpServerEntry],
-				onPermissionRequest: (req) => this.#handlePermissionRequest(gen, req),
-				onUpdate: (sessionId, update) => this.#handleAcpUpdate(gen, sessionId, update),
-				onExit: (info) => {
-					this.#liveConns.delete(conn!);
-					this.#onAcpExit(gen, conn!, info);
-				},
-				log: (msg, data) => this.#log(msg, data),
+			let published = false;
+			const log = (msg: string, data?: unknown) => this.#log(msg, data);
+			conn = await startAgyBackend({
+				installation: profileKey.bin, source: launch.bin, binArgs: this.#opts.binArgs,
+				fullMcpOutput: profileKey.fullMcpOutput, contextUnlock: profileKey.noAutoCompaction,
+				deriveBin: this.#opts.deriveBin, assertOpen: assertNotClosing, log,
+			}, (bin) => {
+				const attempt = new AcpConnection({
+					bin, binArgs, agent, extraEnv, log,
+					contextMode: useCatalogProxy ? "pi" : "native",
+					onContextSample: this.#opts.onContextSample,
+					cwd: cwd || this.#opts.defaultCwd || process.cwd(),
+					requireSessionId: true,
+					mcpServers: () => [mcpServerEntry],
+					onPermissionRequest: (req) => this.#handlePermissionRequest(gen, req),
+					onUpdate: (sessionId, update) => this.#handleAcpUpdate(gen, sessionId, update),
+					onExit: (info) => {
+						this.#liveConns.delete(attempt);
+						if (published) this.#onAcpExit(gen, attempt, info);
+					},
+				});
+				this.#generation = gen;
+				conn = attempt;
+				this.#conn = attempt;
+				this.#liveConns.add(attempt);
+				this.#spawnCount += 1;
+				this.#maxLiveAgy = Math.max(this.#maxLiveAgy, this.#liveConns.size);
+				log("broker-spawn-agy", { generation: gen, bin, agent: agent ?? null, noAutoCompaction: useCatalogProxy });
+				return attempt;
 			});
-
-			this.#generation = gen;
-			this.#conn = conn;
+			assertNotClosing();
+			if (!conn.alive) throw new BrokerError("BACKEND_START_FAILED", "Antigravity CLI exited during startup");
 			this.#mcp = mcpHandle;
 			this.#frozenCatalog = frozenEntries;
 			this.#liveSessions.clear();
-
-			this.#liveConns.add(conn);
-			this.#spawnCount += 1;
-			this.#maxLiveAgy = Math.max(this.#maxLiveAgy, this.#liveConns.size);
-
-			this.#log("broker-spawn-agy", {
-				generation: gen,
-				bin,
-				agent: agent ?? null,
-				noAutoCompaction: useCatalogProxy,
-			});
-
-			await conn.start();
-
-			// D-3: Check #closing right after conn.start()!
-			if (this.#closing) {
-				await conn.stop().catch(() => {});
-				this.#liveConns.delete(conn);
-				if (this.#conn === conn) {
-					this.#conn = undefined;
-					this.#liveSessions.clear();
-				}
-				if (this.#mcp === mcpHandle) this.#mcp = undefined;
-				await mcpHandle.close().catch(() => {});
-				throw new BrokerError("BROKER_SHUTTING_DOWN", "Broker shut down during backend startup");
-			}
-
-			if (!conn.alive) {
-				throw new BrokerError("BACKEND_START_FAILED", "Antigravity CLI exited during startup");
-			}
-
+			published = true;
 			return { conn, generation: gen };
 		} catch (err) {
 			if (conn) {
@@ -1139,6 +1110,9 @@ export class AgyBroker implements BrokerServerHandler {
 			}
 			checkNotCancelled();
 
+			const mismatch = contextMismatch(params.contextMode, conn.contextMode);
+			if (mismatch) throw new BrokerError("CONTEXT_MODE_MISMATCH", mismatch);
+
 			const { owned, sessionMode, createdSession } = await this.#openOrReuseSession(
 				client,
 				conn,
@@ -1325,6 +1299,10 @@ export class AgyBroker implements BrokerServerHandler {
 					mustFallback = true;
 				}
 			}
+		}
+
+		if (requestedSid && params.contextMode === "pi" && (!params.fallback || params.fallback.replayIncomplete)) {
+			throw new BrokerError("INCOMPLETE_REPLAY", INCOMPLETE_REPLAY);
 		}
 
 		// Fresh session (`new` or `fallback`).

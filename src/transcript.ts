@@ -12,6 +12,7 @@
 // (<pi-tools-update>): the pi-bridge pre-declares the tools an extension can
 // activate (src/bridge-catalog.ts), so the session can already call them.
 import { createHash } from "node:crypto";
+import { CONTEXT_CONTRACTS, type ContextMode } from "./context-contract.js";
 import { getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, getSystemMessageText, type AssistantMessage, type Message, type TranscriptContext } from "@earendil-works/pi-ai";
 import { UNBRIDGED_TOOLS } from "./bridge-catalog.js";
 import type { TurnPart } from "./driver-types.js";
@@ -19,6 +20,7 @@ import type { TurnPart } from "./driver-types.js";
 export type AcpImage = { data: string; mimeType: string };
 
 export interface AcpInput {
+	replayIncomplete?: true;
 	prompt: string;
 	images: AcpImage[];
 	contextBlock?: { uri: string; text: string };
@@ -37,6 +39,7 @@ export interface WarmItem {
 
 /** What a reusable ACP session is known to hold. */
 export interface WarmSession {
+	contextMode?: ContextMode;
 	sessionId: string;
 	/** Only settled turns can supply a durable native cursor. */
 	nativeStep?: number;
@@ -141,8 +144,8 @@ function serializeRange(messages: Message[], imageBase = 0): { text: string; ima
 /** Maximum UTF-8 byte size of a `pi://transcript` or `pi://transcript-delta`
  *  resource block. `agy acp` truncates a single `session/prompt` past 192 KB
  *  from the end, which would cut off recent messages and the user's prompt. */
-export const LOCKED_REPLAY_BUDGET_BYTES = 160_000;
-export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000;
+export const LOCKED_REPLAY_BUDGET_BYTES: number = CONTEXT_CONTRACTS.native.replayBudgetBytes;
+export const UNLOCKED_REPLAY_BUDGET_BYTES: number = CONTEXT_CONTRACTS.pi.replayBudgetBytes;
 /** Kept for warm transcript deltas, which still use agy's priming-part path. */
 export const MAX_TRANSCRIPT_BYTES = LOCKED_REPLAY_BUDGET_BYTES;
 
@@ -300,7 +303,7 @@ function headWithinBytes(text: string, maxBytes: number): string {
 /** Select bounded historical text before selecting its images. Image slots are
  *  reserved at the size of the omission notice, so numbering cannot push a
  *  retained message past the text budget. */
-function historyReplay(messages: readonly Message[], maxBytes: number): { text: string; images: AcpImage[] } {
+function historyReplay(messages: readonly Message[], maxBytes: number): { text: string; images: AcpImage[]; incomplete: boolean } {
 	const rendered = messages.map((message) => ({
 		message,
 		...serializeMessage(message, 0, () => REPLAY_IMAGE_OMITTED),
@@ -353,7 +356,8 @@ function historyReplay(messages: readonly Message[], maxBytes: number): { text: 
 	}).text);
 	if (truncated) parts.unshift(truncated);
 	if (omitted > 0) parts.unshift(`[Earlier ${omitted} history messages omitted to fit the context replay budget]`);
-	return { text: parts.length ? `<pi_history>\n${parts.join("\n\n")}\n</pi_history>` : "", images };
+	const incomplete = omitted > 0 || allowed.some(flags => flags.includes(false));
+	return { text: parts.length ? `<pi_history>\n${parts.join("\n\n")}\n</pi_history>` : "", images, incomplete };
 }
 
 /** Text-only view of bounded history; use freshInput to include image blocks. */
@@ -410,6 +414,7 @@ export function freshInput(context: TranscriptContext, maxBytes = UNLOCKED_REPLA
 		? `Current input images: ${images.map((_, index) => `[Attached image ${replay.images.length + index + 1}]`).join(", ")}.`
 		: "";
 	return {
+		...(replay.incomplete ? { replayIncomplete: true } : {}),
 		prompt: [system, tools, replay.text, live, liveReferences].filter(Boolean).join("\n\n"),
 		images: [...replay.images, ...images],
 	};
@@ -1004,6 +1009,7 @@ function toWarmSession(data: Partial<WarmSession> | null | undefined): WarmSessi
 		systemPrompt: String(data.systemPrompt),
 		tools: String(data.tools),
 	};
+	if (data.contextMode === "pi" || data.contextMode === "native") warm.contextMode = data.contextMode;
 	if (typeof data.contentHash === "string") warm.contentHash = data.contentHash;
 	if (Array.isArray(data.keys)) warm.keys = data.keys.map((key) => String(key));
 	if (Array.isArray(data.items)) {

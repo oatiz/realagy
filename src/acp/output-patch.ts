@@ -12,6 +12,8 @@
 // than patching an unrelated address or silently using an incomplete bypass.
 
 import { inspectExecutable, type ExecutableImage, type ExecutableRegion } from "./binary-image.js";
+import { buildGoFunctions, findGoText } from "./go-symbols.js";
+import { withPatchCheck } from "./patch-check.js";
 import { patchMcpSerialization, type McpSerializationPatchResult } from "./mcp-serialization-patch.js";
 
 
@@ -20,7 +22,7 @@ interface PatchAdapter {
 	suffix: Buffer;
 	branchOffset: number;
 	branchSize: number;
-	matchesBranch(data: Buffer, offset: number, regionEnd: number): boolean;
+	matchesBranch(data: Buffer, offset: number, region: ExecutableRegion): boolean;
 	patch(data: Buffer, offset: number, vaddr: number, executable: readonly ExecutableRegion[]): number;
 }
 
@@ -49,6 +51,11 @@ const X64_ADAPTER: PatchAdapter = {
 	},
 };
 
+function arm64BranchDelta(instruction: number): number {
+	const immediate = (instruction >>> 5) & 0x7ffff;
+	return (immediate & 0x40000 ? immediate - 0x80000 : immediate) * 4;
+}
+
 // The same decorator on macOS arm64:
 //   cmp x1, #0
 //   b.le return_original_tool
@@ -66,9 +73,7 @@ const ARM64_ADAPTER: PatchAdapter = {
 	},
 	patch(data, offset, vaddr, executable) {
 		const instruction = data.readUInt32LE(offset);
-		const immediate = (instruction >>> 5) & 0x7ffff;
-		const displacement = (immediate & 0x40000 ? immediate - 0x80000 : immediate) * 4;
-		const target = vaddr + displacement;
+		const target = vaddr + arm64BranchDelta(instruction);
 		assertExecutableTarget(target, executable);
 		const delta = target - vaddr;
 		if (delta % 4 !== 0 || delta < -0x8000000 || delta > 0x7fffffc) {
@@ -87,10 +92,17 @@ const ARM64_ADAPTER_164: PatchAdapter = {
 	prefix: Buffer.from("027c40935f0000f1", "hex"), // sxtw x2,w0; cmp x2,#0
 	suffix: Buffer.from("e22300f9e0077cb2", "hex"), // str x2,[sp,#64]; mov x0,#48
 	branchOffset: 8,
-	matchesBranch(data, offset, regionEnd) {
-		const target = offset + 148;
-		return offset % 4 === 0 && data.readUInt32LE(offset) === 0x540004ad && target + RETURN_TOOL_164.length <= regionEnd
-			&& data.subarray(target, target + RETURN_TOOL_164.length).equals(RETURN_TOOL_164);
+	matchesBranch(data, offset, region) {
+		if (offset % 4 || !ARM64_ADAPTER.matchesBranch(data, offset, region)) return false;
+		const target = offset + arm64BranchDelta(data.readUInt32LE(offset));
+		const end = target + RETURN_TOOL_164.length;
+		if (target < offset + this.branchSize + this.suffix.length || end > region.offset + region.size
+			|| !data.subarray(target, end).equals(RETURN_TOOL_164)) return false;
+		const text = findGoText(data);
+		const fn = buildGoFunctions(data).get("tooldecorators.newOutputTruncationDecoratorWithMode.func1");
+		if (!fn || text.textOff !== region.offset || text.textVa !== region.vaddr || fn.entryOff % 4 || fn.size % 4) return false;
+		const start = text.textOff + fn.entryOff;
+		return start <= offset - this.branchOffset && end <= start + fn.size && start + fn.size <= region.offset + region.size;
 	},
 };
 
@@ -125,8 +137,8 @@ function signatureMatches(data: Buffer, image: ExecutableImage, adapter: PatchAd
 			const offset = data.indexOf(adapter.prefix, from);
 			const suffixAt = offset + adapter.branchOffset + adapter.branchSize;
 			if (offset < 0 || suffixAt + adapter.suffix.length > end) break;
-			if (adapter.matchesBranch(data, offset + adapter.branchOffset, end)
-				&& data.subarray(suffixAt, suffixAt + adapter.suffix.length).equals(adapter.suffix)) {
+			if (data.subarray(suffixAt, suffixAt + adapter.suffix.length).equals(adapter.suffix)
+				&& adapter.matchesBranch(data, offset + adapter.branchOffset, region)) {
 				matches.push({ offset, region });
 				if (matches.length > 1) return matches;
 			}
@@ -154,7 +166,7 @@ export function patchAgyOutputTruncation(source: Buffer): OutputPatchResult {
 /** Complete MCP bypass: decorator plus both native model-input serializers.
  * Apply after context unlocking, and preserve its USER_INPUT decision. */
 export function patchAgyMcpOutput(source: Buffer, userInputUnlocked = false): OutputPatchResult & { serialization: McpSerializationPatchResult["gates"] } {
-	const decorator = patchAgyOutputTruncation(source);
-	const serialization = patchMcpSerialization(decorator.data, userInputUnlocked);
+	const decorator = withPatchCheck("output-decorator", () => patchAgyOutputTruncation(source));
+	const serialization = withPatchCheck("mcp-serialization", () => patchMcpSerialization(decorator.data, userInputUnlocked));
 	return { ...decorator, data: serialization.data, serialization: serialization.gates };
 }

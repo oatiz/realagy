@@ -14,6 +14,7 @@
 //     never triggers a backend respawn.
 
 import { randomUUID } from "node:crypto";
+import { INCOMPLETE_REPLAY } from "../context-contract.js";
 import { BackgroundMessages, type BackgroundItem, type BackgroundNotice } from "../acp/background.js";
 import { acpMode, acpModelSlug } from "../acp/driver.js";
 import { isAgyRetryNotice, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "../acp/events.js";
@@ -428,6 +429,9 @@ export class BrokerClientDriver implements TurnDriver {
 		}
 
 		const rawFallback = request.fallback;
+		if (useFallbackDirectly && request.contextMode === "pi" && (!rawFallback || rawFallback.replayIncomplete)) {
+			throw new BrokerError("INCOMPLETE_REPLAY", INCOMPLETE_REPLAY);
+		}
 		const effectivePrompt = useFallbackDirectly && rawFallback ? rawFallback.prompt : request.prompt;
 		const effectiveImages = useFallbackDirectly && rawFallback ? rawFallback.images : request.images;
 		const effectiveContextBlock = useFallbackDirectly && rawFallback ? rawFallback.contextBlock : request.contextBlock;
@@ -435,6 +439,7 @@ export class BrokerClientDriver implements TurnDriver {
 
 		const systemPromptAppend = this.#opts.systemPrompt?.(this.#frozenTools);
 		const params: TurnStartParams = {
+			...(request.contextMode !== undefined ? { contextMode: request.contextMode } : {}),
 			turnId: turn.id,
 			piSessionId: this.#resolvePiSessionId(request),
 			cwd: request.cwd,

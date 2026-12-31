@@ -66,9 +66,30 @@ Every change in `/realagy settings` is normalized and written atomically to `~/.
 - `instructions` must be a string; line endings are normalized and surrounding whitespace is trimmed. An empty string is dropped.
 - `/realagy settings` preserves file-only keys (`inactivityMin`, `idleShutdownMin`, `toolCatalog`, `instructions`). Edit them in the file and run `/reload`.
 - Unknown keys in `config.json` are ignored and stripped the next time `/realagy settings` saves the file.
-- When `noAutoCompaction` or `fullMcpOutput` is enabled, realagy must be able to derive and verify the patched `agy` binary for the current platform (Windows x64 PE, Linux x64 ELF, or macOS arm64 Mach-O). If an unsupported architecture or unrecognized binary layout is encountered, startup fails closed rather than running an unverified binary; disable the corresponding toggle only if you intentionally want the stock `agy` behavior.
+- With `noAutoCompaction: true`, Realagy stops before sending an incomplete history replay. Compact the history in Pi or start a new session. If the requested context mode differs from the running backend, let the parent Pi finish its active turns and restart the backend. After upgrading the extension, restart the parent and its workers together.
+- On each backend start, Realagy checks the installed `agy` first. It records a stable build only after the requested patches and the ACP v1 handshake succeed. An existing backend keeps running until it would normally restart. This check does not send a prompt or verify account access.
+- If a different build fails a layout check or ACP initialization, Realagy can start the recorded build once. It verifies the cached executable against both the stable record and its checksum. The installation path, platform, architecture, patch revision, `noAutoCompaction`, and `fullMcpOutput` must match. There is no fallback on first use or after changing to an untested combination. A previous cache entry alone does not count as a successful handshake.
+- A fallback warning identifies the failed check and the build in use. With `REALAGY_TRACE_USAGE` enabled, look for `agy-patch-report`, `agy-promoted`, or `agy-fallback`. Sign-in, publisher verification, signing, and file errors do not select an older build. To test a specific CLI without using your normal fallback, set `AGY_BIN` to a separate installation path.
 - Realagy recognizes the tested macOS arm64 builds of agy 1.6.4 and 1.6.5. Other `applyTruncation` builds must match the supported layout and pass macOS publisher verification. Both checks apply even when both options are off. If verification fails, set `AGY_BIN` to an original, supported executable.
 - The Pi model limits describe the model to Pi. They do not enforce a per-request spending or generation cap in agy.
+
+### Patch report
+
+Run `/realagy patches` in the parent Pi to see which build Realagy checked and which one started. The report describes the last startup in this parent, not a live process check. It does not start `agy`, send a prompt, or require tracing. After a reload the report stays empty until the next check.
+
+Realagy uses the version reported by the backend that started. If the installed build could not start, Realagy can identify it from a known build hash, a previous handshake for the same file, or a release string in recent macOS arm64 builds. It does not run an unverified CLI to get its version. If the version is unknown or two builds share a version, compare the first 12 characters of their SHA-256 hashes.
+
+The report lists `customization-budget`, `context-unlock`, `output-decorator`, and `mcp-serialization`. The last two checks both depend on `fullMcpOutput`.
+
+| Status | Meaning |
+|---|---|
+| `verified` | The module passed its layout check on this build. |
+| `cached` | Realagy verified the cached executable's hash. It did not repeat the layout check. |
+| `disabled` | The current patch selection excluded this module. |
+| `failed` | The module rejected the layout. The report names the failed check when available. |
+| `not checked` | An earlier failure stopped the checks, or the result was not available. |
+
+The module results apply to the installed build only. If a fallback starts, you can continue with the same patch settings. Realagy retries the installed CLI at the next backend start and notifies you when it works again. If neither build starts, the message explains what blocked the fallback. A successful patch check alone does not confirm ACP initialization, sign-in, or model access.
 
 ## Model token limits and overrides
 
@@ -100,7 +121,7 @@ Token limit overrides only change the metadata reported to Pi. They do not incre
 | `REALAGY_BROKER_FILE` | *(unset)* | Absolute path to a Broker descriptor. Takes precedence over Herald discovery. |
 | `PI_HERALD_CHILD`, `PI_HERALD_OWNER_PID` | *(unset)* | With `PI_HERALD_CHILD=1`, a Managed Worker uses the owner PID to find the Parent's descriptor. It does not start its own `agy` if discovery fails. |
 | `GEMINI_HOME` | `~/.gemini` | Base directory for Antigravity CLI state: `<GEMINI_HOME>/antigravity-cli` (conversations, brain, logs, `settings.json`) and `<GEMINI_HOME>/config/agents` (hidden agent profiles) |
-| `REALAGY_TRACE_USAGE` | *(unset)* | Set to `1` (or any non-empty value other than `0` or `false`) to append JSONL diagnostic events to `~/.pi/agent/realagy/usage-trace.jsonl`, or set to an absolute path to write to that file. Logs turn plans, token counts, binary derivation, catalog proxy rewrites, and session retention actions; never logs prompt or tool content |
+| `REALAGY_TRACE_USAGE` | *(unset)* | Set to `1` (or any non-empty value other than `0` or `false`) to append JSONL diagnostic events to `~/.pi/agent/realagy/usage-trace.jsonl`, or set to an absolute path to write to that file. Includes `context-sample` measurements, turn plans, token counts, binary derivation, catalog proxy rewrites, and session retention actions. `/realagy context` works without tracing. |
 | `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy` | *(unset)* | Upstream HTTP(S) proxy URL used by the loopback Cloud Code catalog proxy when forwarding to `https://daily-cloudcode-pa.googleapis.com` (`HTTPS_PROXY` takes precedence over `HTTP_PROXY` for HTTPS targets) |
 | `NO_PROXY`, `no_proxy` | *(unset)* | Comma-separated hostnames, `.domain` suffixes, or `*` that bypass the upstream proxy in the loopback catalog proxy |
 
@@ -110,7 +131,8 @@ Token limit overrides only change the metadata reported to Pi. They do not incre
 | --- | --- |
 | `~/.pi/agent/realagy/config.json` | User configuration written by `/realagy settings` (`0600`) |
 | `~/.pi/agent/realagy/brokers/pid-<pid>.json` | Parent Broker descriptor (`0600`) with the local endpoint and a 256-bit authentication token. Keep this file private. |
-| `~/.pi/agent/realagy/derived-bin/<slot>/agy-<sha256>-<revision>-<patches>[.exe]` | Private executable and `.sha256` sidecar. Each absolute CLI path and switch combination gets a separate slot. On upgrade, realagy prunes obsolete derivatives only in that slot. Existing flat cache files are left alone. |
+| `~/.pi/agent/realagy/derived-bin/<slot>/agy-<sha256>-<revision>-<patches>[.exe]` | Private executables and `.sha256` sidecars. Upgrades can retain multiple large files so another Pi process can finish starting. To reclaim the entire cache, close all Pi instances first. Removing `derived-bin` also removes your fallback until another build initializes successfully. |
+| `~/.pi/agent/realagy/derived-bin/<slot>/stable.json` | Last initialized build for this installation and patch profile. Contains hashes, format, patch revision, slot ID, and the server version if available. |
 | `~/.pi/agent/realagy/usage-trace.jsonl` | Default diagnostic log file when `REALAGY_TRACE_USAGE=1` |
 | `~/.gemini/config/agents/realagy-<hash>.md` | Hidden custom agent profile written when `agentProfile: true` (`GEMINI_HOME` respected). Keyed by bridged tool set hash so concurrent Pi instances with different tool loadouts do not collide; refreshed on each turn and deleted after 7 days without use |
 | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI settings (`GEMINI_HOME` respected). On startup, if `queuedMessages` is unset or empty, realagy sets `"queuedMessages": "send-immediately"` (following symlinks and leaving existing values or malformed JSON untouched) so mid-turn Pi steering interrupts immediately |

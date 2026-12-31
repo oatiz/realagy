@@ -20,6 +20,7 @@ const TRACE_DIR = path.join(__dirname, "trace");
 const RESULTS_JSON = path.join(__dirname, "last-run-results.json");
 
 const BROKER_SPEC = path.join(SPECS_DIR, "SharedAgyBroker.tla");
+const START_SPEC = path.join(SPECS_DIR, "VerifiedAgyStart.tla");
 const RETENTION_SPEC = path.join(SPECS_DIR, "SharedAgyRetention.tla");
 const fastMode = process.argv.includes("--fast");
 
@@ -74,6 +75,7 @@ console.log(`Mode: ${fastMode ? "FAST (--fast)" : "FULL (exhaustive)"}\n`);
 
 // 1. Positive Exhaustive Model Checks (Safety + Deadlock + Weak Fairness Liveness)
 const positiveSpecs = [
+	{ spec: START_SPEC, cfg: path.join(SPECS_DIR, "VerifiedAgyStart.cfg"), label: "Verified startup: candidate, fallback, shutdown" },
 	{ spec: RETENTION_SPEC, cfg: path.join(SPECS_DIR, "SharedAgyRetention.cfg"), label: "Retention (2C, 1S, 2G, safety+liveness)" },
 	{ spec: RETENTION_SPEC, cfg: path.join(SPECS_DIR, "SharedAgyRetention3Clients.cfg"), label: "Retention (3C, 1S, 2G, safety+liveness)" },
 	{ spec: BROKER_SPEC, cfg: path.join(SPECS_DIR, "SharedAgyBroker_HeraldParentWait.cfg"), label: "Broker HeraldParentWait (non-global serial)" },
@@ -114,6 +116,8 @@ const mutantSpecs = [
 	{ spec: RETENTION_SPEC, cfg: "Retention_M3_AcquireIgnoresDeleting.cfg", expect: [12], label: "M19 DB Safety: acquire() ignores deleting=1 tombstone" },
 	{ spec: RETENTION_SPEC, cfg: "Retention_M4_PruneIgnoresServerPid.cfg", expect: [12], label: "M20 DB Safety: sweep() prunes lease ignoring server_pid" },
 	{ spec: RETENTION_SPEC, cfg: "Retention_M5_BrokerCallsCreated_Liveness.cfg", expect: [13], label: "M21 C-8 Liveness: Broker created() blocks 7d reclaim" },
+	{ spec: START_SPEC, cfg: "VerifiedAgyStart_NoExitWait.cfg", expect: [12], label: "M22 INV-1: retry before failed process exits" },
+	{ spec: START_SPEC, cfg: "VerifiedAgyStart_NoCloseCheck.cfg", expect: [12], label: "M23 startup: retry after close" },
 ];
 
 const mutantResults = mutantSpecs.map((m) =>
@@ -171,7 +175,7 @@ function printSection(title, rows) {
 }
 
 printSection("1. Positive Exhaustive Verification", positiveResults);
-printSection("2. Mutation Falsification (21 Mutants)", mutantResults);
+printSection(`2. Mutation Falsification (${mutantResults.length} Mutants)`, mutantResults);
 printSection("3. Experiment A: Scaling & Symmetry", scalingResults);
 printSection("4. Experiments B & C: Dual-Candidate Checks", experimentResults);
 console.log("\n--- 5. Runtime Prototypes & everystate conform ---");

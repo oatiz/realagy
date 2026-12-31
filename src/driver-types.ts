@@ -3,8 +3,10 @@
 // store, and the extension wiring depend on this interface only, so tests can
 // substitute a scripted driver.
 
+import type { ContextMode } from "./context-contract.js";
 import type { NativeToolResult } from "./native-tools.js";
 export interface DriverTurnRequest {
+	contextMode?: ContextMode;
 	cwd: string;
 	/** Base model slug (effort tier separate) or the exact ACP model id. */
 	model: string;
@@ -33,7 +35,7 @@ export interface DriverTurnRequest {
 	/** The complete input to send instead when `conversationId` cannot be
 	 *  continued and a fresh session is created. Without it a delta prompt
 	 *  would reach a session that never saw the earlier turns. */
-	fallback?: { prompt: string; images?: Array<{ data: string; mimeType: string }>; contextBlock?: { uri: string; text: string }; parts?: TurnPart[] };
+	fallback?: { replayIncomplete?: true; prompt: string; images?: Array<{ data: string; mimeType: string }>; contextBlock?: { uri: string; text: string }; parts?: TurnPart[] };
 	signal?: AbortSignal;
 	/** Inactivity cap in minutes (parked tool calls pause it). Fractional
 	 *  values are valid. 0, the default, disables the cap. */

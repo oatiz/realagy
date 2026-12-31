@@ -35,15 +35,18 @@ const toolResult = (id: string, name: string, text: string, isError = false): Me
 	({ role: "toolResult", toolCallId: id, toolName: name, content: [{ type: "text", text }], isError, timestamp: 3 });
 const ctx = (messages: Message[]) => ({ messages }) as unknown as TranscriptContext;
 
-function harness() {
+function harness(contextMode?: () => "native" | "pi") {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "realagy-provider-acp-"));
 	const capture = path.join(dir, "requests.ndjson");
 	const dbDir = path.join(dir, "conversations");
 	fs.mkdirSync(dbDir);
 	fs.writeFileSync(capture, "");
+	const server = path.resolve("tests/helpers/fake-acp-server.mjs");
+	const fake = path.join(dir, "fake-agy");
+	if (contextMode) fs.writeFileSync(fake, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(server)} ${JSON.stringify(capture)} "$@"\n`, { mode: 0o755 });
 	const driver = new AcpDriver({
 		bin: process.execPath,
-		binArgs: [path.join(process.cwd(), "tests/helpers/fake-acp-server.mjs"), capture],
+		...(contextMode ? { deriveBin: async () => fake, noAutoCompaction: () => contextMode() === "pi" } : { binArgs: [server, capture] }),
 		extraEnv: { FAKE_ACP_DB_DIR: dbDir, FAKE_ACP_RESUME: "1" },
 		conversationsDir: () => dbDir,
 	});
@@ -51,7 +54,7 @@ function harness() {
 	driver.onTurnEnd = (outcome) => failParkedCalls(roundTrips, outcome);
 	const persisted: WarmSession[] = [];
 	const sessions: AcpSessions = { onWarm: (warm) => persisted.push(warm) };
-	const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions, replayBudgetBytes: () => MAX_TRANSCRIPT_BYTES });
+	const stream = createStreamSimple({ entries: [...TEST_MODELS], driver, roundTrips, sessions, contextMode, replayBudgetBytes: () => MAX_TRANSCRIPT_BYTES });
 	const model = toPiModel(TEST_MODELS.find((entry) => entry.id === "gemini-3-8-flash")!);
 	const wire = () => fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as WireRequest);
 	const prompts = () => wire().filter((request) => request.method === "session/prompt").map((request) => ({
@@ -427,5 +430,59 @@ test("mid-turn tool model switch (exit_plan_mode) cancels the parked ACP prompt,
 		assert.ok(!handoff.includes("Plan the migration"));
 	} finally {
 		await driver.close();
+	}
+});
+
+test.skipIf(process.platform === "win32")("Pi mode preserves multibyte history and live input, rebuilding on compaction and on mode changes", async () => {
+	let mode: "pi" | "native" = "pi";
+	const h = harness(() => mode);
+	try {
+		const history = `HEAD-${"文".repeat(300_000)}-MIDDLE-${"界".repeat(300_000)}-TAIL`;
+		const live = `start-${"🌍".repeat(60_000)}-end`;
+		const head = [system(), user(history), user(live)];
+		const first = await h.turn(head);
+		assert.equal(first.reason, "stop");
+		assert.equal(h.persisted[0].contextMode, "pi");
+		await h.turn([...head, first.message, user("continue")]);
+		const compacted = [system(), user("summary only"), user("after compaction")];
+		const next = await h.turn(compacted);
+		mode = "native";
+		await h.turn([...compacted, next.message, user("native turn")]);
+		const prompts = h.prompts();
+		assert.equal(prompts.length, 4);
+		assert.ok(prompts[0].text.includes(history) && prompts[0].text.endsWith(live));
+		assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+		assert.ok(prompts[1].text === "continue");
+		assert.notEqual(prompts[2].sessionId, prompts[0].sessionId);
+		assert.ok(prompts[2].text.includes("summary only") && !prompts[2].text.includes("HEAD-"));
+		assert.ok(prompts[3].text.includes("summary only") && prompts[3].text.endsWith("native turn"));
+		assert.equal(h.persisted.at(-1)?.contextMode, "native");
+	} finally {
+		await h.driver.close();
+		fs.rmSync(path.dirname(h.dbDir), { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32")("Pi mode blocks incomplete replay only when needed, before any more prompts", async () => {
+	const h = harness(() => "pi");
+	try {
+		const big = user("a".repeat(1_150_000));
+		const one = await h.turn([system(), big]);
+		const two = await h.turn([system(), big, one.message, big]);
+		assert.equal(two.reason, "stop");
+		const history = [system(), big, one.message, big, two.message, user("continue")];
+		const checkpoint = h.sessions.warm!;
+		assert.equal((await h.turn(history)).reason, "stop");
+		assert.equal(h.prompts().length, 3);
+		for (const warm of [checkpoint, undefined]) {
+			h.sessions.warm = warm;
+			const blocked = await h.turn(history);
+			assert.equal(blocked.reason, "error");
+			assert.match(blocked.message.errorMessage ?? "", /replay limit/);
+			assert.equal(h.prompts().length, 3);
+		}
+	} finally {
+		await h.driver.close();
+		fs.rmSync(path.dirname(h.dbDir), { recursive: true, force: true });
 	}
 });
